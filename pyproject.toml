@@ -1,0 +1,19 @@
+[project]
+name = "apm-point"
+version = "0.1.0"
+description = "APM_CS 의뢰 → Platter View → Avantage Point 자동 지정 (오프라인 검증용)"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "Pillow", "PyYAML"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+apm-point = "apm_point.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["apm_point"]
