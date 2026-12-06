@@ -26,13 +26,15 @@ def write_summary(path: Path, cands, regions=None, info=None) -> None:
     if info:
         lines.append(f"method: {info.get('method')}  noise_sigma: {info.get('noise_sigma')}  "
                      f"shift_px: {info.get('reference_shift_px')}  clip_px: {info.get('clip_px')}")
-        if info.get("pair_gap_contrast"):
-            lines.append("pair_gap_contrast: " + ", ".join(f"{k}={v}" for k, v in info["pair_gap_contrast"].items()))
+        lines.append(f"fg_noise_sigma: {info.get('fg_noise_sigma')}")
+        if info.get("pair_boundary"):
+            lines.append("pair_boundary (evidence/uncertainty_px): " + ", ".join(
+                f"{k}={v['evidence']}/{v['uncertainty_px']}" for k, v in info["pair_boundary"].items()))
     if regions:
-        lines.append("slot\tsample\tsize_mm\trect\ttouch_px\tclip_px\tflags")
+        lines.append("slot\tsample\tsize_mm\trect\ttouch_px\tclip_px\tflags\tnotes")
         for r in regions:
             lines.append(f"{r.slot_id}\t{r.name}\t{r.rect_mm[0]:.1f}x{r.rect_mm[1]:.1f}\t{r.rectangularity:.2f}\t"
-                         f"{r.touching_px}\t{r.clip_px}\t{'; '.join(r.flags) or 'OK'}")
+                         f"{r.touching_px}\t{r.clip_px}\t{'; '.join(r.flags) or 'OK'}\t{'; '.join(r.notes)}")
     lines.append("point\tslot\tclearance_um\trequired_um\tneeds_review")
     for c in cands:
         lines.append(f"{c.name}\t{c.slot_id}\t{c.clearance_um:.0f}\t{c.required_um:.0f}\t{c.needs_review}")

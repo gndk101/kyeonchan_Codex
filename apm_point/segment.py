@@ -60,18 +60,60 @@ def difference_score(img: np.ndarray, ref_aligned: np.ndarray,
     if a.ndim == 2:
         a, b = a[..., None], b[..., None]
     sel = calib if calib is not None and calib.sum() > 500 else np.ones(a.shape[:2], bool)
-    ratio = np.ones(a.shape[2])
-    for _ in range(4):  # 차분이 작은(=홀더) 픽셀만으로 노출비 재추정
-        d = np.abs(a - b * ratio).max(axis=2)
-        cut = np.percentile(d[sel], 50)
-        use = sel & (d <= cut)
-        ratio = np.median(a[use], axis=0) / np.maximum(np.median(b[use], axis=0), 1e-6)
+    ratio = _exposure_ratio(a, b, sel)
     # 중앙값 필터를 쓰지 않는다: 1~2 px 간격선이 지워진다
     d = np.abs(a - b * ratio).max(axis=2)
     sel_d = d[sel]
     med = np.median(sel_d[sel_d <= np.percentile(sel_d, 50)])
     sigma = 1.4826 * np.median(np.abs(sel_d[sel_d <= np.percentile(sel_d, 50)] - med)) + med
     return d, float(max(sigma, 1.0))
+
+
+def _exposure_ratio(a: np.ndarray, b: np.ndarray, sel: np.ndarray) -> np.ndarray:
+    """채널별 노출비 a ≈ ratio·b. 8비트 정수 영상의 중앙값끼리 나누면 1단계(~1%)씩 틀리므로
+    차분이 큰 10%를 뺀 픽셀의 평균으로 구한다."""
+    ratio = np.ones(a.shape[2])
+    for _ in range(4):
+        d = np.abs(a - b * ratio).max(axis=2)
+        use = sel & (d <= np.percentile(d[sel], 90))
+        ratio = a[use].sum(axis=0) / np.maximum(b[use].sum(axis=0), 1e-6)
+    return ratio
+
+
+def smoothed_difference(img, ref_raw, ref_med, use_raw, calib, smooth_px: float = 2.0):
+    """max_c |G(영상_c - 노출비_c·기준_c)|. 드러난 홀더 무늬(use_raw)에서는 원본 기준, 그 밖은 각인을 지운
+    기준과 비교한다. 반환: (점수, 격자 바깥 프레임에서 잰 점수 잡음 σ)."""
+    a = img.astype(float)
+    if a.ndim == 2:
+        a, ref_raw, ref_med = a[..., None], ref_raw[..., None], ref_med[..., None]
+    sel = calib if calib is not None and calib.sum() > 500 else np.ones(a.shape[:2], bool)
+    out = np.zeros(a.shape[:2])
+    ratio = _exposure_ratio(a, ref_raw.astype(float), sel)
+    for ch in range(a.shape[2]):
+        d = np.where(use_raw, a[..., ch] - ratio[ch] * ref_raw[..., ch], a[..., ch] - ratio[ch] * ref_med[..., ch])
+        out = np.maximum(out, np.abs(ndimage.gaussian_filter(d, smooth_px)))
+    v = out[sel]
+    sig = float(np.median(v) + 1.4826 * np.median(np.abs(v - np.median(v))))
+    return out, max(sig, 0.3)
+
+
+_REF_CACHE: dict = {}
+
+
+def _median_reference(ref_al: np.ndarray, k: int) -> np.ndarray:
+    """기준 영상 중앙값 필터(느림, 수 초). 같은 기준 영상이면 다시 계산하지 않는다."""
+    import hashlib
+
+    key = (hashlib.sha1(np.ascontiguousarray(ref_al).tobytes()).hexdigest(), ref_al.shape, k)
+    if key not in _REF_CACHE:
+        if ref_al.ndim == 3:
+            out = np.stack([ndimage.median_filter(ref_al[..., i], size=k) for i in range(ref_al.shape[2])], axis=2)
+        else:
+            out = ndimage.median_filter(ref_al, size=k)
+        if len(_REF_CACHE) >= 8:
+            _REF_CACHE.pop(next(iter(_REF_CACHE)))
+        _REF_CACHE[key] = out
+    return _REF_CACHE[key]
 
 
 def local_ncc(a: np.ndarray, b: np.ndarray, win: int = 7) -> np.ndarray:
@@ -99,6 +141,46 @@ def copper_mask(rgb: np.ndarray, hue_deg: tuple[float, float] = (5, 45),
     m = (h >= hue_deg[0]) & (h <= hue_deg[1]) & (hsv[..., 1] >= min_sat) & (hsv[..., 2] >= min_val)
     m = ndimage.binary_opening(m, iterations=1)
     return ndimage.binary_closing(m, iterations=1)
+
+
+def anchored_clips(copper: np.ndarray, geometry: HolderGeometry, clip_prior: dict,
+                   anchor_frac: float = 0.18, pad_px: float = 10.0) -> np.ndarray:
+    """클립 예상 자리에 뿌리를 둔 세로 띠 안의 구리색 픽셀만 클립으로 남긴다.
+
+    현장 배치: 위 시료(T) 왼쪽 끝을 누르는 클립은 칸 아래쪽(B 쪽 반)의 왼쪽 가장자리에서,
+    아래 시료(B) 오른쪽 끝을 누르는 클립은 칸 위쪽 반의 오른쪽 가장자리에서 세로로 뻗어 온다.
+    그 '뿌리' 영역(칸 폭의 anchor_frac, 시료가 없는 홀더 면)에서 구리색 픽셀을 찾고, 그 가로 범위
+    (홀더 세로 방향 기준) ± pad_px 의 세로 띠를 칸 안에서 클립으로 본다. 띠 밖의 구리색(금색 막 등)은
+    클립이 아니다.
+    """
+    out = np.zeros_like(copper)
+    shape = copper.shape
+    for label in geometry.labels:
+        u0, v0, u1, v1 = geometry.cell_uv(label)
+        vm = (v0 + v1) / 2
+        cell = polygon_mask(shape, geometry.cell_polygon(label))
+        for sub, side in clip_prior.items():
+            va, vb = (vm, v1) if sub == "T" else (v0, vm)
+            w = anchor_frac * (u1 - u0)
+            ua, ub = (u0, u0 + w) if side == "left" else (u1 - w, u1)
+            root = copper & polygon_mask(shape, geometry.polygon(ua, va, ub, vb))
+            if root.sum() < 10:
+                continue
+            ys, xs = np.nonzero(root)
+            # 홀더 세로 방향(칸 가운데 u 에서 v0→v1)에 수직인 좌표로 띠 폭을 잰다
+            uc = (ua + ub) / 2
+            pa, pb = np.array(geometry.to_px(uc, v0)), np.array(geometry.to_px(uc, v1))
+            t = (pb - pa) / np.linalg.norm(pb - pa)
+            nrm = np.array([-t[1], t[0]])
+            q = (xs - pa[0]) * nrm[0] + (ys - pa[1]) * nrm[1]
+            lo, hi = np.percentile(q, 1) - pad_px, np.percentile(q, 99) + pad_px
+            cy, cx = np.nonzero(cell)
+            qc = (cx - pa[0]) * nrm[0] + (cy - pa[1]) * nrm[1]
+            inband = (qc >= lo) & (qc <= hi)
+            strip = np.zeros_like(copper)
+            strip[cy[inband], cx[inband]] = True
+            out |= copper & strip
+    return out
 
 
 # ---------------------------------------------------------------- 형태 검사
@@ -179,6 +261,7 @@ class SampleRegion:
     gap_px: float | None        # 같은 칸 이웃 시료와의 최소 간격(대략값, 판정에는 쓰지 않음)
     flags: list[str] = field(default_factory=list)
     clip_px: int = 0             # 시료를 덮은 클립 면적(px) — 정보용, 확인 요청 아님
+    notes: list[str] = field(default_factory=list)   # 정보용 (확인 요청 아님)
 
     @property
     def ok(self) -> bool:
@@ -205,10 +288,15 @@ class SegmentConfig:
     clip_min_sat: float = 0.3
     clip_keepout_um: float = 300.0       # 클립에서 측정 가능 면까지 띄울 거리
     clip_prior: dict | None = None       # 현장: {"T": "left", "B": "right"} (config/default.yaml)
+    clip_anchor_frac: float = 0.18       # 클립 뿌리(시료 없는 홀더 면) 폭 / 칸 폭
+    clip_strip_pad_um: float = 600.0     # 클립 띠 폭 여유(끝의 넓은 누름판, 기울기)
     clip_zone_um: float = 2500.0         # 클립 예상 끝에서 측정 금지 길이 (클립 검출과 별개로 항상 적용)
     pair_line_split: bool = True         # 같은 칸 위/아래 시료를 직선 간격으로 나눔
     pair_max_offset_um: float = 1500.0   # 칸 중간선에서 간격 직선을 찾는 범위
-    pair_gap_max_contrast: float = 0.6   # 간격선 평균 차분 / 시료 차분 이 이보다 크면 간격 불분명
+    pair_min_evidence: float = 1.5       # 위/아래 경계 증거(간격 대비·색 단차 / 잡음 σ) 최소값
+    pair_located_px: float = 8.0         # 경계 불확실 폭이 이 이하면 위치를 안다고 본다(이웃 띠만 적용)
+    fg_smooth_px: float = 2.0            # 전경 판정용 부호 차분 평활(가우스 σ, px)
+    engrave_min_diff: float = 20.0       # 기준 영상에서 각인·구멍으로 볼 (원본-중앙값) 밝기 차
     touch_keepout_um: float = 500.0      # 간격 미검출 시 이웃 쪽 금지 띠 폭
     min_area_ratio: float = 0.6          # 같은 로딩 시료 면적 중앙값 대비 이보다 작으면 플래그
     min_contrast: float = 10.0           # 그레이 레벨. 홀더와 이보다 비슷한 시료는 구분 못 함 → 플래그
@@ -273,60 +361,121 @@ def _trim_gap(m: np.ndarray, score: np.ndarray, bg_sure: np.ndarray, depth: int)
 
 
 def split_pair_by_line(union: np.ndarray, score: np.ndarray, p0, p1, max_offset_px: float,
-                       max_angle_deg: float = 4.0) -> tuple[np.ndarray, float, float]:
-    """한 칸의 위/아래 시료 합집합을 가장 그럴듯한 '간격 직선'으로 나눈다.
+                       max_angle_deg: float = 4.0, color: np.ndarray | None = None,
+                       sigma: float = 1.0, valid: np.ndarray | None = None,
+                       min_evidence: float = 1.5) -> tuple[np.ndarray, float, float, float, dict]:
+    """한 칸의 위/아래 시료 합집합을 가장 그럴듯한 경계 직선으로 나눈다.
 
-    두 시료는 같은 방향으로 놓인 직사각형이고 그 사이 간격에는 홀더가 비쳐 차분이 낮다.
-    칸 중간선(p0→p1) 주변 ±max_offset_px, ±max_angle_deg 범위에서 직선을 훑어
-    선 위 픽셀의 평균 차분이 가장 낮은 직선을 고른다. 클립이 시료를 가로질러 영역이 끊겨도,
-    watershed 경계가 구불구불해도 직선으로 나뉜다.
-    반환: (위쪽 마스크, 간격 대비 = 선 위 평균 차분 / 시료 중앙 차분, 선 위 픽셀 비율)
+    칸 중간선(p0→p1) 주변 ±max_offset_px, ±max_angle_deg 범위의 직선마다 두 가지 증거를 잰다.
+      - 간격: 선 위 차분이 양옆보다 낮다(홀더가 비침).
+      - 색 단차: 선 위쪽 띠와 아래쪽 띠의 평균 색이 다르다. 같은 웨이퍼의 C/E 조각도 막 두께가
+        조금 달라 색이 다르므로, 간격 없이 맞닿아도 경계가 보인다.
+    증거 = max(간격 대비, 색 단차) / 잡음 σ (픽셀당 대비). 가장 큰 직선을 고르고,
+    증거가 min_evidence 미만이거나 비슷한 다른 후보가 있으면 경계 위치를 모르는 것으로 보고
+    불확실 폭을 탐색 범위 전체로 돌려준다(호출 측이 그 띠를 측정 면에서 뺀다).
+    반환: (위쪽 마스크, 간격 대비(선/시료 차분), 증거, 불확실 반폭 px, 직선 {c, a, off})
     """
     if union.sum() < 50:
-        return union.copy(), 1.0, 0.0
+        return union.copy(), 1.0, 0.0, max_offset_px, {}
     med = float(np.median(score[union])) + 1e-6
-    # 간격이 넓으면 간격 픽셀이 배경으로 분류되어 union 에 없다 → 두 시료 합집합의 볼록 껍질에서 찾는다
     hull = convex_hull_mask(union)
+    if valid is not None:
+        hull &= valid
     ys, xs = np.nonzero(hull)
     vals = score[ys, xs]
+    cols = None if color is None else color[ys, xs].astype(float).reshape(len(ys), -1)
     p0 = np.asarray(p0, float)
     p1 = np.asarray(p1, float)
     base = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
     c = (p0 + p1) / 2
-    best = (math.inf, 0.0, 0.0, 0.0)
     bw = 0.5
+    side_bins = 6          # 단차를 볼 양쪽 띠 폭 3 px
+    best = None
     for da in np.linspace(-max_angle_deg, max_angle_deg, 17):
         a = base + math.radians(da)
         nx, ny = -math.sin(a), math.cos(a)            # 아래쪽(B 쪽)을 향하는 법선
         d = (xs - c[0]) * nx + (ys - c[1]) * ny
-        sel = np.abs(d) <= max_offset_px + 2
+        lim = max_offset_px + 2 + side_bins * bw + 2
+        sel = np.abs(d) <= lim
         if sel.sum() < 20:
             continue
-        bins = np.round((d[sel] + max_offset_px + 2) / bw).astype(int)
+        bins = np.round((d[sel] + lim) / bw).astype(int)
         nb = int(bins.max()) + 1
         cnt = np.bincount(bins, minlength=nb).astype(float)
         sm = np.bincount(bins, weights=vals[sel], minlength=nb)
-        # 간격 폭(~1–3 px)에 해당하는 창으로 평활
         win = np.ones(3)
         cnt_s = np.convolve(cnt, win, "same")
-        sm_s = np.convolve(sm, win, "same")
-        mean = np.where(cnt_s > 0, sm_s / np.maximum(cnt_s, 1), np.inf)
-        offs = np.arange(nb) * bw - max_offset_px - 2
-        ok = (np.abs(offs) <= max_offset_px) & (cnt_s >= 0.5 * np.percentile(cnt_s[cnt_s > 0], 75))
+        line = np.where(cnt_s > 0, np.convolve(sm, win, "same") / np.maximum(cnt_s, 1), np.inf)
+        offs = np.arange(nb) * bw - lim
+        k_side = np.ones(side_bins)
+        # 선 양쪽 띠(선에서 1.5 px 떨어진 곳부터 3 px)의 평균
+        def band(x, cnt_):
+            s_ = np.convolve(x, k_side, "full")[:nb]          # [i-side_bins+1 .. i]
+            n_ = np.convolve(cnt_, k_side, "full")[:nb]
+            return s_, n_
+        sa, na = band(sm, cnt)
+        g = 3                                                   # 선 중심에서 띠까지 건너뛸 bin
+        def shift(x, k):  # x[i+k]
+            out = np.zeros_like(x)
+            if k > 0:
+                out[:-k] = x[k:]
+            elif k < 0:
+                out[-k:] = x[:k]
+            else:
+                out[:] = x
+            return out
+        above_s, above_n = shift(sa, -g), shift(na, -g)          # bins [i-g-side+1 .. i-g]
+        below_s, below_n = shift(sa, g + side_bins - 1), shift(na, g + side_bins - 1)
+        ma = np.where(above_n > 0, above_s / np.maximum(above_n, 1), np.nan)
+        mb = np.where(below_n > 0, below_s / np.maximum(below_n, 1), np.nan)
+        gap_ev = (np.fmin(ma, mb) - line) / sigma
+        step_ev = np.zeros(nb)
+        if cols is not None:
+            diff2 = np.zeros(nb)
+            for ch in range(cols.shape[1]):
+                smc = np.bincount(bins, weights=cols[sel, ch], minlength=nb)
+                scs, _ = band(smc, cnt)
+                ca = shift(scs, -g) / np.maximum(above_n, 1)
+                cb = shift(scs, g + side_bins - 1) / np.maximum(below_n, 1)
+                diff2 = np.maximum(diff2, np.abs(ca - cb))
+            step_ev = diff2 / sigma
+        ev = np.nan_to_num(np.maximum(gap_ev, step_ev), nan=0.0, neginf=0.0, posinf=0.0)
+        need = 0.5 * np.percentile(cnt_s[cnt_s > 0], 75)
+        ok = ((np.abs(offs) <= max_offset_px) & (cnt_s >= need) & (above_n >= need * side_bins / 3)
+              & (below_n >= need * side_bins / 3))
         if not ok.any():
             continue
-        i = int(np.argmin(np.where(ok, mean, np.inf)))
-        if mean[i] < best[0]:
-            best = (float(mean[i]), a, float(offs[i]), float(cnt_s[i] / max(cnt_s.max(), 1)))
-    if not math.isfinite(best[0]):
-        return union.copy(), 1.0, 0.0
-    _, a, off, frac = best
+        evm = np.where(ok, ev, -np.inf)
+        i = int(np.argmax(evm))
+        # 증거가 최댓값의 60% 이상인 위치들의 퍼짐 = 경계 위치 불확실 폭 (간격이 보이면 양쪽 가장자리 포함)
+        strong = ok & (evm >= 0.6 * evm[i])
+        spread = float(np.abs(offs[strong] - offs[i]).max()) if strong.any() else 0.0
+        cand = (float(evm[i]), a, float(offs[i]), float(line[i]) / med, spread)
+        if best is None or cand[0] > best[0]:
+            best = cand
+    if best is None:
+        return union.copy(), 1.0, 0.0, max_offset_px, {}
+    evidence, a, off, contrast, spread = best
+    unc = min(spread + 2.0, max_offset_px) if evidence >= min_evidence else max_offset_px
     nx, ny = -math.sin(a), math.cos(a)
     yy, xx = np.nonzero(union)
     top = np.zeros_like(union)
     above = (xx - c[0]) * nx + (yy - c[1]) * ny < off
     top[yy[above], xx[above]] = True
-    return top, best[0] / med, frac
+    return top, contrast, evidence, unc, {"c": (float(c[0]), float(c[1])), "a": a, "off": off}
+
+
+def line_band(shape, line: dict, half_width_px: float, bbox=None) -> np.ndarray:
+    """split_pair_by_line 이 돌려준 직선 둘레 ±half_width_px 띠 마스크."""
+    out = np.zeros(shape, bool)
+    if not line:
+        return out
+    sl = bbox if bbox is not None else (slice(0, shape[0]), slice(0, shape[1]))
+    yy, xx = np.mgrid[sl]
+    nx, ny = -math.sin(line["a"]), math.cos(line["a"])
+    d = (xx - line["c"][0]) * nx + (yy - line["c"][1]) * ny - line["off"]
+    out[sl] = np.abs(d) <= half_width_px
+    return out
 
 
 def _end_zone(mask: np.ndarray, side: str, zone_px: float) -> np.ndarray:
@@ -359,10 +508,7 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
         # 홀더의 가는 각인(십자선)·잔무늬를 지운 기준과 비교한다. 시료가 덮은 곳에서 각인이
         # 차분에 비쳐 시료 내부에 가짜 경계가 생기는 것을 막는다. (간격으로 보이는 홀더 면은 그대로 낮음)
         k = max(3, int(round(cfg.ref_median_um / cfg.um_per_px)) | 1)
-        if ref_al.ndim == 3:
-            ref_cmp = np.stack([ndimage.median_filter(ref_al[..., i], size=k) for i in range(ref_al.shape[2])], axis=2)
-        else:
-            ref_cmp = ndimage.median_filter(ref_al, size=k)
+        ref_cmp = _median_reference(ref_al, k)
         score_med, sigma = difference_score(img, ref_cmp, calib)
         score_raw, _ = difference_score(img, ref_al, calib)
         # 드러난 각인·구멍(무늬가 기준과 일치)은 원본 기준 차분으로 배경 처리,
@@ -370,6 +516,14 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
         g_ref0 = ref_al.mean(axis=2) if ref_al.ndim == 3 else ref_al
         ncc0 = local_ncc(gray, g_ref0, cfg.ncc_window)
         score = np.where(ncc0 > cfg.ncc_min, np.minimum(score_raw, score_med), score_med)
+        # 전경(씨앗) 판정: 채널별 '부호 있는' 차분을 먼저 평활하고 크기를 잰다. |차분|을 평활하면 잡음의
+        # 양의 편향이 남아 홀더와 밝기가 비슷한 시료(맨 Si, 회색 막)를 놓친다.
+        # 각인·구멍(원본 기준과 각인을 지운 기준이 크게 다른 곳)만 각인을 지운 기준과 비교한다.
+        g_med = ref_cmp.mean(axis=2) if ref_cmp.ndim == 3 else ref_cmp
+        engr = ndimage.binary_dilation(np.abs(g_ref0.astype(float) - g_med) > cfg.engrave_min_diff, iterations=1)
+        fg_score, fg_sigma_s = smoothed_difference(img, ref_al, ref_cmp, (ncc0 > cfg.ncc_min) | ~engr, calib,
+                                                   cfg.fg_smooth_px)
+        info["fg_noise_sigma"] = round(fg_sigma_s, 2)
         info["reference_shift_px"] = tuple(int(v) for v in shift)
         info["noise_sigma"] = round(sigma, 2)
         info["method"] = "reference-difference"
@@ -386,7 +540,7 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
         # 내부에 낮은 점이 생기는데, 이것이 배경 씨앗이 되면 시료가 파먹힌다.
         # 씨앗용 전경: 평활(σ=2)하면 잡음이 ~1/3 로 줄어 대비가 작은(어두운) 시료도 큰 씨앗을 얻는다
         smooth = ndimage.gaussian_filter(score, 1.5)
-        fg = ndimage.gaussian_filter(score, 2.0) > max(cfg.fg_sigma * sigma, cfg.min_contrast)
+        fg = fg_score > max(cfg.fg_sigma * fg_sigma_s, cfg.min_contrast)
         ncc = ncc0
         info["ncc_used"] = True
         bg_sure = (smooth < cfg.bg_sigma * sigma) & (ncc > cfg.ncc_min)
@@ -415,7 +569,12 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
     # 구리색 클립: 빈 홀더와 달라 전경으로 잡히므로 별도 영역으로 떼어낸다
     clip = np.zeros(shape, bool)
     if cfg.clip_detect and img.ndim == 3:
-        clip = ndimage.binary_dilation(copper_mask(img, cfg.clip_hue_deg, cfg.clip_min_sat), iterations=1)
+        copper = copper_mask(img, cfg.clip_hue_deg, cfg.clip_min_sat)
+        if cfg.clip_prior:
+            # 막 간섭색(금색·갈색 SiO2/Si3N4)도 구리색일 수 있다: 클립 예상 자리에서 시작하는 띠만 클립
+            copper = anchored_clips(copper, geometry, cfg.clip_prior, cfg.clip_anchor_frac,
+                                    cfg.clip_strip_pad_um / cfg.um_per_px)
+        clip = ndimage.binary_dilation(copper, iterations=1)
         fg &= ~clip
         bg_sure &= ~clip
         info["clip_px"] = int(clip.sum())
@@ -441,12 +600,20 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
                 empty = ndimage.binary_erosion(polygon_mask(shape, geometry.subslot_polygon(sid)), iterations=3)
                 markers[empty & ~fg] = bg_label
 
-    ws = ndimage.watershed_ift(_gradient(score, gray), markers)
-    ws[(ws == clip_label) & ~clip] = bg_label      # 클립 영역은 커지지 않게
+    grad = _gradient(score, gray)
+    ws = ndimage.watershed_ift(grad, markers)
+    leaked = (ws == clip_label) & ~clip
+    if leaked.any():
+        # 클립 표지가 클립 밖(시료 끝의 대비 낮은 부분 등)으로 번진 픽셀은 클립 표지 없이 다시 나눈다
+        m2 = markers.copy()
+        m2[m2 == clip_label] = 0
+        ws[leaked] = ndimage.watershed_ift(grad, m2)[leaked]
     info["missing"] = missing
 
     # 같은 칸 위/아래 쌍은 직선 간격으로 다시 나눈다 (클립이 가로질러도, 경계가 구불구불해도)
     pair_gap: dict[str, float] = {}
+    pair_line: dict[str, tuple] = {}
+    sigma_n = float(info.get("noise_sigma", 1.0) or 1.0)
     if cfg.pair_line_split:
         for label in geometry.labels:
             t_id, b_id = f"{label}-T", f"{label}-B"
@@ -458,11 +625,16 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
             vm = (v0 + v1) / 2
             p0, p1 = geometry.to_px(u0, vm), geometry.to_px(u1, vm)
             off_px = cfg.pair_max_offset_um / cfg.um_per_px
-            top, contrast, _ = split_pair_by_line(union, score, p0, p1, off_px)
+            top, contrast, ev, unc, line = split_pair_by_line(
+                union, score, p0, p1, off_px, color=img if img.ndim == 3 else gray, sigma=sigma_n,
+                valid=~clip, min_evidence=cfg.pair_min_evidence)
             ws[union & top] = kt
             ws[union & ~top] = kb
             pair_gap[label] = contrast
+            pair_line[label] = (line, unc, ev)
         info["pair_gap_contrast"] = {k: round(v, 2) for k, v in pair_gap.items()}
+        info["pair_boundary"] = {k: {"evidence": round(v[2], 2), "uncertainty_px": round(v[1], 1)}
+                                 for k, v in pair_line.items()}
 
     regions = []
     px_mm = cfg.um_per_px / 1000
@@ -526,6 +698,12 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
             border = mb & ~ndimage.binary_erosion(mb)
             gap = float(d[border].min()) - 1 if border.any() else None
         is_touching = S > 0 and touching / S > cfg.max_touching_fraction
+        partner = f"{label}-{'B' if sub == 'T' else 'T'}"
+        pair_info = pair_line.get(label)
+        # 같은 칸 짝과 맞닿음: 경계는 직선 분리로 정했고, 위치를 모르면 불확실 띠를 측정 면에서 뺀다.
+        # 측정원이 들어가지 못하면 그때 확인 요청(여유 부족)이 된다.
+        touch_partner = is_touching and touch_with == partner and pair_info is not None
+        notes = []
 
         # 다른 칸으로 새어 나갔는지
         own_cell = polygon_mask(shape, geometry.cell_polygon(label))
@@ -536,12 +714,12 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
             flags.append(f"크기 범위 밖 {size_mm[0]:.1f}x{size_mm[1]:.1f} mm")
         if rect < cfg.min_rectangularity:
             flags.append(f"직사각형도 낮음 {rect:.2f} (이웃과 붙었거나 일부만 검출)")
-        if is_touching:
+        if is_touching and not touch_partner:
             flags.append(f"이웃 시료({touch_with})와 간격 미검출 {touching}px (경계는 추정값)")
+        elif touch_partner:
+            notes.append(f"짝 시료({partner})와 간격 없이 맞닿음 — 경계 증거 {pair_info[2]:.1f}")
         if leak > 0.05:
             flags.append(f"다른 칸으로 {leak:.0%} 넘침")
-        if label in pair_gap and pair_gap[label] > cfg.pair_gap_max_contrast:
-            flags.append(f"위/아래 시료 사이 간격 불분명 (대비 {pair_gap[label]:.2f}) — 경계는 추정값")
 
         usable = ndimage.binary_erosion(m, iterations=cfg.edge_margin_px)
         side = cfg.clip_prior.get(sub) if cfg.clip_prior else None
@@ -561,13 +739,17 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
         clip_band = int(round(cfg.clip_keepout_um / cfg.um_per_px))
         if clip[bb].any():
             ub &= ndimage.distance_transform_edt(~clip[bb]) > clip_band
+        if pair_info is not None and pair_info[1] > cfg.pair_located_px:
+            half = pair_info[1] + cfg.edge_margin_px + int(round(cfg.touch_keepout_um / cfg.um_per_px))
+            ub &= ~line_band(shape, pair_info[0], half, bb)[bb]
+            notes.append(f"위/아래 경계 위치 불확실 ±{pair_info[1] * cfg.um_per_px:.0f} µm — 그 띠를 측정 면에서 뺌")
         usable[bb] = ub
         for e in (exclusions or {}).get(sid, []):
             x0, y0, x1, y1 = e
             usable[y0:y1, x0:x1] = False
         regions.append(SampleRegion(sid, samples[sid], m, usable, float(full.sum() * px_mm ** 2),
                                     size_mm, float(rect), touching, gap, flags,
-                                    clip_px=int(covered.sum())))
+                                    clip_px=int(covered.sum()), notes=notes))
     if info["method"] != "reference-difference":
         # 기준 영상 없이는 안전을 보장할 수 없으므로(합성 시험에서 플래그 없는 오검출 발생) 전부 확인 요청
         for r in regions:

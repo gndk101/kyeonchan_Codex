@@ -30,10 +30,15 @@ segmentation:        # 시료 분리 (apm_point/segment.py). 실제 Platter View
   clip_keepout_um: 300       # 클립에서 측정 가능 면까지 거리
   clip_prior: {T: left, B: right}   # 현장 배치: 위 시료 왼쪽 끝, 아래 시료 오른쪽 끝을 클립이 덮음
   clip_zone_um: 2500         # 위 끝에서 측정 금지 길이 (클립 검출과 별개로 항상 적용)
+  clip_anchor_frac: 0.18     # 클립 뿌리(시료 없는 홀더 면) 폭 / 칸 폭 — 실제 홀더로 확인
+  clip_strip_pad_um: 600     # 클립 띠 폭 여유
   ref_median_um: 800         # 기준 영상에서 지울 각인(십자선) 폭의 약 2배
   pair_line_split: true      # 같은 칸 위/아래 시료를 직선 간격으로 나눔
   pair_max_offset_um: 1500
-  pair_gap_max_contrast: 0.6
+  pair_located_px: 8         # 경계 불확실 폭이 이 이하면 위치를 안다고 봄
+  engrave_min_diff: 20       # 기준 영상에서 각인·구멍으로 볼 밝기 차(원본-중앙값)
+  fg_smooth_px: 2.0          # 전경 판정용 부호 차분 평활 σ(px)
+  pair_min_evidence: 1.5     # 위/아래 경계 증거(간격·색 단차 / 잡음) 최소값. 미만이면 경계 불확실 띠를 비움
   min_area_ratio: 0.6
   min_contrast: 10.0
 

@@ -48,9 +48,24 @@ def _capsule(p0, p1, width):
     return _rect((x0 + x1) / 2, (y0 + y1) / 2, L, width, ang)
 
 
+def _film_plan(rng):
+    """칸(=웨이퍼)마다 막 종류와 중심 두께(nm). 맨 Si(자연 산화막)도 섞는다."""
+    kind = rng.choice(["SiO2", "Si3N4", "bare"], p=[0.5, 0.3, 0.2])
+    if kind == "bare":
+        return "SiO2", rng.uniform(1.0, 3.0)
+    return kind, rng.uniform(20.0, 1000.0)
+
+
 def make_real(um_per_px=60.0, gap_mm=0.1, seed=0, n_empty=0, shift=(3, -2), noise=4.0,
-              clips=True, perspective=0.0, sample_frac=(0.75, 0.3), side_margin_frac=0.04):
-    """sample_frac: 시료 (가로, 세로) / 칸 한 변. side_margin_frac: 칸 옆 경계에서 시료 끝까지 / 칸 한 변."""
+              clips=True, perspective=0.0, sample_frac=(0.75, 0.3), side_margin_frac=0.04,
+              films=False, si_brightness=None, return_meta=False, film_plan=None):
+    """sample_frac: 시료 (가로, 세로) / 칸 한 변. side_margin_frac: 칸 옆 경계에서 시료 끝까지 / 칸 한 변.
+
+    films=True: 시료 색을 Si 위 막의 박막 간섭색으로 그린다(thinfilm.py). 칸 하나 = 웨이퍼 하나,
+      위(T)=중심 조각 C, 아래(B)=가장자리 조각 E. E 는 막이 조금 얇고 긴 변 방향으로 두께 기울기가 크다.
+      si_brightness: 맨 Si 의 8비트 밝기(조명·노출). None 이면 60–220 에서 무작위(홀더 회색 95 근처 포함).
+      film_plan: 칸별 [(막, 두께 nm), ...] 9개를 직접 지정(시험용). None 이면 무작위.
+    """
     rng = np.random.default_rng(seed)
     s = 1000.0 / um_per_px            # px per mm
     margin = int(round(4 * s))
@@ -101,10 +116,18 @@ def make_real(um_per_px=60.0, gap_mm=0.1, seed=0, n_empty=0, shift=(3, -2), nois
     empty = set(rng.choice(slots, size=n_empty, replace=False)) if n_empty else set()
     samples, gt, clip_polys = {}, {}, []
     sw, sh = sample_frac[0] * CELL_MM, sample_frac[1] * CELL_MM
+    img = np.repeat(img[..., None], 3, axis=2)
+    meta = {}
+    if films:
+        from thinfilm import decode_srgb, film_rgb, linear_rgb
+        b_si = rng.uniform(60, 220) if si_brightness is None else si_brightness
+        gain = float(decode_srgb(b_si) / linear_rgb(2.0).mean())
+        meta["si_brightness"] = round(float(b_si), 1)
     side = side_margin_frac * CELL_MM
     for i, l in enumerate(labels):
         r, c = divmod(i, 3)
         cu0, cv = c * CELL_MM, (r + 0.5) * CELL_MM
+        film, t0 = (film_plan[i] if film_plan else _film_plan(rng)) if films else (None, None)
         for sub in "TB":
             sid = f"{l}-{sub}"
             ang = math.radians(rng.uniform(-0.8, 0.8))
@@ -119,10 +142,25 @@ def make_real(um_per_px=60.0, gap_mm=0.1, seed=0, n_empty=0, shift=(3, -2), nois
             if sid in empty:
                 continue
             cover = _cover([poly], W, H)
-            val = rng.choice([rng.uniform(150, 230), rng.uniform(35, 70)])
-            img = img * (1 - cover) + (val + rng.normal(0, 3, (H, W))) * cover
+            if films:
+                if sub == "T":   # 중심 조각
+                    tc, grad = t0 * (1 + rng.normal(0, 0.01)), rng.normal(0, 0.01)
+                else:            # 가장자리 조각: 얇고 반경 방향 기울기가 큼
+                    tc, grad = t0 * rng.uniform(0.90, 0.97), rng.choice([-1, 1]) * rng.uniform(0.03, 0.08)
+                ys, xs = np.nonzero(cover > 0)
+                cx_px, cy_px = hm(pu, pv)
+                along = ((xs - cx_px) * math.cos(ang) + (ys - cy_px) * math.sin(ang)) / (sw * s / 2)
+                t_px = tc * (1 + grad * along / 2) + rng.normal(0, 0.3, xs.size)
+                col = np.full((H, W, 3), 0.0)
+                col[ys, xs] = film_rgb(np.maximum(t_px, 0.5), film, gain)
+                meta[sid] = {"film": film, "thickness_nm": round(float(tc), 1),
+                             "rgb": [int(v) for v in film_rgb(tc, film, gain).round()]}
+            else:
+                val = rng.choice([rng.uniform(150, 230), rng.uniform(35, 70)])
+                col = (val + rng.normal(0, 3, (H, W)))[..., None]
+            img = img * (1 - cover[..., None]) + col * cover[..., None]
             gt[sid] = cover > 0.5
-            samples[sid] = f"LOT{100 + i}_W{1 + (sub == 'B'):02d}_{'C' if sub == 'T' else 'E'}"
+            samples[sid] = f"LOT{100 + i}_W{i + 1:02d}_{'C' if sub == 'T' else 'E'}"
             if clips:
                 if sub == "T":   # 왼쪽 클립: 칸 아래쪽에서 올라와 위 시료 왼쪽 끝을 덮음
                     x = pu - sw / 2 + 1.1
@@ -132,10 +170,11 @@ def make_real(um_per_px=60.0, gap_mm=0.1, seed=0, n_empty=0, shift=(3, -2), nois
                     a, b = (x, cv - gap_mm / 2 - sh - 0.8), (x, pv)
                 clip_polys.append([hm(u, v) for u, v in _capsule(a, b, 1.2)])
                 clip_polys.append([hm(u, v) for u, v in _rect(b[0], b[1], 1.8, 1.8, 0)])
-    img = img + rng.normal(0, noise, (H, W))
-    rgb = np.repeat(img[..., None], 3, axis=2)
+    rgb = img + rng.normal(0, noise, (H, W))[..., None] + rng.normal(0, noise / 2, (H, W, 3))
+    meta["clip_mask"] = np.zeros((H, W), bool)
     if clip_polys:
         cc = _cover(clip_polys, W, H)
+        meta["clip_mask"] = cc > 0.5
         rgb = rgb * (1 - cc[..., None]) + (COPPER + rng.normal(0, 5, (H, W, 3))) * cc[..., None]
     img = np.clip(rgb, 0, 255).astype(np.uint8)
     ref = np.clip(np.repeat(ref[..., None], 3, axis=2), 0, 255).astype(np.uint8)
@@ -143,6 +182,8 @@ def make_real(um_per_px=60.0, gap_mm=0.1, seed=0, n_empty=0, shift=(3, -2), nois
                           "br": corners[2].tolist(), "bl": corners[3].tolist()},
            "rows": 3, "cols": 3, "labels": "ABCDEFGHI",
            "holes": {"inset_mm": HOLE_INSET_MM, "radius_mm": HOLE_R_MM, "holder_mm": HOLDER_MM}}
+    if return_meta:
+        return img, ref, cfg, samples, gt, meta
     return img, ref, cfg, samples, gt
 
 
@@ -155,7 +196,8 @@ if __name__ == "__main__":
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "examples/real_layout")
     gap = float(sys.argv[2]) if len(sys.argv) > 2 else 0.1
     out.mkdir(parents=True, exist_ok=True)
-    img, ref, geom, samples, _ = make_real(gap_mm=gap, n_empty=2)
+    films = len(sys.argv) > 3 and sys.argv[3] == "films"     # 박막 간섭색 시료 18개
+    img, ref, geom, samples, _ = make_real(gap_mm=gap, n_empty=0 if films else 2, films=films)
     Image.fromarray(img).save(out / "platter.png")
     Image.fromarray(ref).save(out / "empty_holder.png")
     (out / "loading.yaml").write_text(yaml.safe_dump({

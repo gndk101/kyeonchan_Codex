@@ -197,3 +197,70 @@ def test_site_layout_clip_prior_excludes_expected_end(site):
             assert ux.min() > xs.min() + zone_px - 2, r.slot_id
         else:
             assert ux.max() < xs.max() - zone_px + 2, r.slot_id
+
+
+# ---------------------------------------------------------------- 박막 간섭색 시료 (가상 18개 로딩)
+from make_real_layout import make_real  # noqa: E402
+from thinfilm import film_rgb  # noqa: E402
+
+
+def _hsv(rgb):
+    import colorsys
+    return colorsys.rgb_to_hsv(*(np.asarray(rgb, float) / 255))
+
+
+def test_thinfilm_colors_follow_oxide_color_chart():
+    h, s, _ = _hsv(film_rgb(2, "SiO2"))
+    assert s < 0.15                                   # 맨 Si(자연 산화막): 회색
+    h, s, _ = _hsv(film_rgb(110, "SiO2"))
+    assert 200 / 360 < h < 260 / 360 and s > 0.3     # ~100 nm: 짙은 파랑/보라
+    h, s, _ = _hsv(film_rgb(225, "SiO2"))
+    assert 5 / 360 < h < 50 / 360 and s > 0.3        # ~225 nm: 금색 → 구리색 클립과 색이 겹침
+
+
+def test_exposure_ratio_is_not_quantized():
+    from apm_point.segment import _exposure_ratio
+    rng = np.random.default_rng(0)
+    b = np.clip(95 + rng.normal(0, 4, (200, 200, 3)), 0, 255).round()
+    a = np.clip(b * 0.961 + rng.normal(0, 3, b.shape), 0, 255).round()
+    r = _exposure_ratio(a, b, np.ones((200, 200), bool))
+    assert np.all(np.abs(r - 0.961) < 0.005)
+
+
+def _film_case(plan, gap_mm=0.1, si=150, seed=0):
+    img, ref, geom, samples, gt, meta = make_real(um_per_px=60, gap_mm=gap_mm, seed=seed, films=True,
+                                                  si_brightness=si, film_plan=plan, return_meta=True)
+    regs, info = segment_samples(img, HolderGeometry.from_config(geom), samples, SITE_CFG, ref)
+    return regs, gt, meta
+
+
+def _check_points_safe(regs, gt, clip_gt):
+    cl = Clearance(spot_um=400, etch_raster_um=2000, safety_um=200)
+    R = cl.required_radius_um() / 60
+    for c in candidates_from_regions(regs, 60, cl):
+        if c.needs_review or not np.isfinite(c.px[0]):
+            continue
+        yy, xx = np.mgrid[: gt[c.slot_id].shape[0], : gt[c.slot_id].shape[1]]
+        circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
+        assert not (circ & ~(gt[c.slot_id] & ~clip_gt)).any(), c.slot_id
+
+
+def test_gold_films_are_not_taken_for_copper_clips():
+    plan = [("SiO2", 225.0)] * 9                      # 18개 모두 금색 막
+    regs, gt, meta = _film_case(plan)
+    assert len(regs) == 18
+    for r in regs:
+        g = gt[r.slot_id] & ~meta["clip_mask"]
+        iou = (r.mask & g).sum() / (r.mask | g).sum()
+        assert iou > 0.85, (r.slot_id, iou)
+        assert not any("클립이 보이지" in f for f in r.flags), (r.slot_id, r.flags)
+    _check_points_safe(regs, gt, meta["clip_mask"])
+
+
+def test_touching_same_wafer_pair_located_by_color_step():
+    # C/E 조각이 간격 없이 맞닿아도 막 두께 차이에 따른 색 단차로 경계를 찾는다
+    plan = [("SiO2", 120.0), ("Si3N4", 300.0), ("SiO2", 500.0)] * 3
+    regs, gt, meta = _film_case(plan, gap_mm=0.0)
+    review = [r.slot_id for r in regs if r.flags]
+    assert len(review) <= 2, review
+    _check_points_safe(regs, gt, meta["clip_mask"])
