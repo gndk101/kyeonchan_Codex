@@ -1,8 +1,8 @@
 """NEXSA 시료 홀더 3x3(A~I) 격자와 칸별 위/아래 서브슬롯 좌표.
 
 Platter View 카메라는 고정이므로 홀더 네 모서리의 픽셀 좌표를 한 번 측정해 두면
-모든 칸의 ROI 를 자동으로 만든다. 칸 이름 순서(기본: 좌상단부터 행 우선 A,B,C / D,E,F / G,H,I)와
-위/아래 방향은 실제 홀더 표기와 맞는지 확인해야 한다.
+모든 칸의 ROI 를 자동으로 만든다. 칸 이름 순서는 좌상단부터 행 우선 A,B,C / D,E,F / G,H,I
+(로드록 카메라 화면 왼쪽 열에 A, D, G 각인 — Harvard CNS SOP133 사진과 현장 확인).
 """
 from __future__ import annotations
 
@@ -31,13 +31,23 @@ class HolderGeometry:
             raise ValueError("labels 개수가 rows*cols 와 다름")
         return cls(corners, rows, cols, labels, float(cfg.get("cell_margin", 0.0)))
 
+    def homography(self) -> np.ndarray:
+        """정규 좌표 단위 정사각형 → 이미지 네 모서리 원근 변환(3x3).
+        로드록 카메라는 원형 창을 통해 비스듬히 찍으므로 홀더가 사다리꼴로 보인다."""
+        src = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float)
+        A = []
+        for (u, v), (x, y) in zip(src, self.corners):
+            A.append([u, v, 1, 0, 0, 0, -x * u, -x * v, -x])
+            A.append([0, 0, 0, u, v, 1, -y * u, -y * v, -y])
+        _, _, vt = np.linalg.svd(np.array(A))
+        H = vt[-1].reshape(3, 3)
+        return H / H[2, 2]
+
     def to_px(self, u: float, v: float) -> tuple[float, float]:
-        """홀더 정규 좌표 (u: 왼→오, v: 위→아래, 0~1) → 픽셀 (쌍선형)."""
-        tl, tr, br, bl = self.corners
-        top = tl + (tr - tl) * u
-        bot = bl + (br - bl) * u
-        p = top + (bot - top) * v
-        return float(p[0]), float(p[1])
+        """홀더 정규 좌표 (u: 왼→오, v: 위→아래, 0~1) → 픽셀 (원근 변환)."""
+        H = self.homography()
+        x, y, w = H @ np.array([u, v, 1.0])
+        return float(x / w), float(y / w)
 
     def cell_uv(self, label: str) -> tuple[float, float, float, float]:
         i = self.labels.index(label)

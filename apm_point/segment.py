@@ -87,13 +87,35 @@ def local_ncc(a: np.ndarray, b: np.ndarray, win: int = 7) -> np.ndarray:
     return cov / np.sqrt(np.maximum(va, 1e-6) * np.maximum(vb, 1e-6))
 
 
+def copper_mask(rgb: np.ndarray, hue_deg: tuple[float, float] = (5, 45),
+                min_sat: float = 0.3, min_val: float = 0.2) -> np.ndarray:
+    """구리색 클립(시료 고정 클립, 판 고정 클립) 픽셀. Si 시료와 홀더는 채도가 낮아 구분된다."""
+    from PIL import Image
+
+    if rgb.ndim != 3:
+        return np.zeros(rgb.shape, bool)
+    hsv = np.asarray(Image.fromarray(rgb.astype(np.uint8)).convert("HSV"), float) / 255
+    h = hsv[..., 0] * 360
+    m = (h >= hue_deg[0]) & (h <= hue_deg[1]) & (hsv[..., 1] >= min_sat) & (hsv[..., 2] >= min_val)
+    m = ndimage.binary_opening(m, iterations=1)
+    return ndimage.binary_closing(m, iterations=1)
+
+
 # ---------------------------------------------------------------- 형태 검사
 def min_area_rect(mask: np.ndarray) -> tuple[float, float, float]:
     """(긴 변 px, 짧은 변 px, 각도 deg) — 볼록 껍질 회전 캘리퍼스."""
+    return _min_area_rect(mask)[:3]
+
+
+def convex_hull_mask(mask: np.ndarray) -> np.ndarray:
+    return _min_area_rect(mask)[3]
+
+
+def _min_area_rect(mask: np.ndarray):
     edge = mask & ~ndimage.binary_erosion(mask)
     ys, xs = np.nonzero(edge)
     if len(xs) < 3:
-        return 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, mask.copy()
     pts = np.unique(np.column_stack([xs, ys]), axis=0).astype(float)
     pts = np.vstack([pts, pts + [1, 0], pts + [0, 1], pts + [1, 1]])  # 픽셀을 면적으로
     pts = np.unique(pts, axis=0)
@@ -122,7 +144,8 @@ def min_area_rect(mask: np.ndarray) -> tuple[float, float, float]:
         h = np.ptp(rot[:, 1])
         if w * h < best[0]:
             best = (w * h, max(w, h), min(w, h), math.degrees(ang))
-    return best[1], best[2], best[3]
+    hull_m = polygon_mask(mask.shape, hull - 0.5)
+    return best[1], best[2], best[3], hull_m | mask
 
 
 @dataclass
@@ -137,6 +160,7 @@ class SampleRegion:
     touching_px: int            # 같은 칸 이웃 시료와 배경 없이 맞닿은 경계 길이
     gap_px: float | None        # 같은 칸 이웃 시료와의 최소 간격(대략값, 판정에는 쓰지 않음)
     flags: list[str] = field(default_factory=list)
+    clip_px: int = 0             # 시료를 덮은 클립 면적(px) — 정보용, 확인 요청 아님
 
     @property
     def ok(self) -> bool:
@@ -157,12 +181,19 @@ class SegmentConfig:
     ncc_window: int = 7
     ncc_min: float = 0.4                 # 배경 씨앗: 기준 영상과 국소 무늬 상관이 이 이상
     gap_trim_px: int = 3                 # 가장자리에서 간격 판정을 하는 깊이
+    clip_detect: bool = True             # 구리색 클립 자동 제외 (컬러 영상일 때)
+    clip_hue_deg: tuple = (5.0, 45.0)
+    clip_min_sat: float = 0.3
+    clip_keepout_um: float = 300.0       # 클립에서 측정 가능 면까지 띄울 거리
     touch_keepout_um: float = 500.0      # 간격 미검출 시 이웃 쪽 금지 띠 폭
     min_area_ratio: float = 0.6          # 같은 로딩 시료 면적 중앙값 대비 이보다 작으면 플래그
     min_contrast: float = 10.0           # 그레이 레벨. 홀더와 이보다 비슷한 시료는 구분 못 함 → 플래그
 
     @classmethod
     def from_config(cls, cfg: dict, um_per_px: float) -> "SegmentConfig":
+        cfg = dict(cfg)
+        if "clip_hue_deg" in cfg:
+            cfg["clip_hue_deg"] = tuple(cfg["clip_hue_deg"])
         return cls(um_per_px=um_per_px, **cfg)
 
 
@@ -267,6 +298,14 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
     fg = ndimage.binary_opening(fg, iterations=1)
     bg_sure = ndimage.binary_erosion(bg_sure, iterations=1)
 
+    # 구리색 클립: 빈 홀더와 달라 전경으로 잡히므로 별도 영역으로 떼어낸다
+    clip = np.zeros(shape, bool)
+    if cfg.clip_detect and img.ndim == 3:
+        clip = ndimage.binary_dilation(copper_mask(img, cfg.clip_hue_deg, cfg.clip_min_sat), iterations=1)
+        fg &= ~clip
+        bg_sure &= ~clip
+        info["clip_px"] = int(clip.sum())
+
     ids = list(samples)
     missing = []
     for k, sid in enumerate(ids, start=1):
@@ -277,7 +316,9 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
             continue
         markers[s] = k
     bg_label = len(ids) + 1
+    clip_label = len(ids) + 2
     markers[(bg_sure | ~holder_mask) & (markers == 0)] = bg_label
+    markers[clip] = clip_label
     # 기록상 빈 서브슬롯은 배경으로
     for label in geometry.labels:
         for sub in ("T", "B"):
@@ -308,8 +349,11 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
         if n > 1:  # 가장 큰 덩어리만
             sizes = ndimage.sum(m, lab, range(1, n + 1))
             m = lab == (int(np.argmax(sizes)) + 1)
-        L, S, _ = min_area_rect(m)
-        rect = m.sum() / max(L * S, 1)
+        # 클립이 시료 일부를 덮어도 모양 판정이 나빠지지 않도록, 시료 볼록 껍질 안의 클립은 시료로 본다
+        L, S, _, hull_m = _min_area_rect(m)
+        covered = clip & hull_m
+        full = m | covered
+        rect = full.sum() / max(L * S, 1)
         # 같은 칸 이웃
         label, _, sub = sid.partition("-")
         other = f"{label}-{'B' if sub == 'T' else 'T'}"
@@ -325,7 +369,7 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
                 gap = float(d[border].min()) - 1 if border.any() else None
         # 다른 칸으로 새어 나갔는지
         own_cell = polygon_mask(shape, geometry.cell_polygon(label))
-        leak = 1 - (m & own_cell).sum() / m.sum()
+        leak = 1 - (full & own_cell).sum() / full.sum()
 
         size_mm = (L * px_mm, S * px_mm)
         if not (cfg.min_size_mm <= size_mm[1] and size_mm[0] <= cfg.max_size_mm):
@@ -343,14 +387,19 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
         if other in labels_by_id and S > 0 and touching / S > cfg.max_touching_fraction:
             band = max(band, int(round(cfg.touch_keepout_um / cfg.um_per_px)))
         cell_sl = ndimage.find_objects(m.astype(np.uint8))[0]
-        cell_sl = tuple(slice(max(a.start - band - 2, 0), a.stop + band + 2) for a in cell_sl)
+        clip_band = int(round(cfg.clip_keepout_um / cfg.um_per_px))
+        pad = max(band, clip_band) + 2
+        cell_sl = tuple(slice(max(a.start - pad, 0), a.stop + pad) for a in cell_sl)
         near = ndimage.distance_transform_edt(~neighbors[cell_sl]) <= band
         usable[cell_sl] &= ~near
+        if clip[cell_sl].any():
+            usable[cell_sl] &= ndimage.distance_transform_edt(~clip[cell_sl]) > clip_band
         for e in (exclusions or {}).get(sid, []):
             x0, y0, x1, y1 = e
             usable[y0:y1, x0:x1] = False
-        regions.append(SampleRegion(sid, samples[sid], m, usable, float(m.sum() * px_mm ** 2),
-                                    size_mm, float(rect), touching, gap, flags))
+        regions.append(SampleRegion(sid, samples[sid], m, usable, float(full.sum() * px_mm ** 2),
+                                    size_mm, float(rect), touching, gap, flags,
+                                    clip_px=int(covered.sum())))
     if info["method"] != "reference-difference":
         # 기준 영상 없이는 안전을 보장할 수 없으므로(합성 시험에서 플래그 없는 오검출 발생) 전부 확인 요청
         for r in regions:

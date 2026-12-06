@@ -78,7 +78,7 @@ def test_points_inside_own_sample_with_clearance(gap2):
     img, gt, _, regs, _ = gap2
     cl = Clearance(spot_um=400, etch_raster_um=1000, safety_um=100)
     cands = candidates_from_regions(regs, UM, cl)
-    yy, xx = np.indices(img.shape)
+    yy, xx = np.indices(img.shape[:2])
     R = cl.required_radius_um() / UM
     for c in cands:
         assert c.ok
@@ -105,3 +105,46 @@ def test_missing_sample_is_flagged():
     regs, info = segment_samples(img, HolderGeometry.from_config(geom), samples, CFG, ref)
     ghost = next(r for r in regs if r.slot_id == empty)
     assert not ghost.ok and empty in info["missing"]
+
+
+def test_homography_handles_perspective():
+    # 사다리꼴(원근)로 보인 홀더: 네 모서리는 정확히 맞고, 먼 쪽(좁은 위쪽) 절반이 짧게 보이므로
+    # 홀더 중심은 이미지 중간(150)보다 위에 찍힌다. 쌍선형 보간은 150 을 준다.
+    g = HolderGeometry.from_config({"corners_px": {"tl": [100, 0], "tr": [200, 0], "br": [300, 300], "bl": [0, 300]}})
+    for uv, xy in [((0, 0), (100, 0)), ((1, 0), (200, 0)), ((1, 1), (300, 300)), ((0, 1), (0, 300))]:
+        assert g.to_px(*uv) == pytest.approx(xy)
+    assert g.to_px(0.5, 0.5)[1] < 140
+
+
+@pytest.fixture(scope="module")
+def clipped():
+    img, ref, geom, samples, gt = make(gap_px=2, seed=5, n_empty=2, clips=True)
+    regs, info = segment_samples(img, HolderGeometry.from_config(geom), samples, CFG, ref)
+    return img, gt, regs, info
+
+
+def test_clips_detected_and_not_flagged(clipped):
+    img, gt, regs, info = clipped
+    assert info["clip_px"] > 0
+    for r in regs:
+        assert r.ok, (r.slot_id, r.flags)
+        assert r.clip_px > 0, r.slot_id
+
+
+def test_usable_area_keeps_away_from_clips(clipped):
+    from scipy import ndimage
+    from apm_point.segment import copper_mask
+    img, gt, regs, _ = clipped
+    near_clip = ndimage.distance_transform_edt(~copper_mask(img)) * UM < CFG.clip_keepout_um
+    for r in regs:
+        assert not (r.usable & near_clip).any(), r.slot_id
+
+
+def test_points_with_clips_stay_inside_sample(clipped):
+    img, gt, regs, _ = clipped
+    cl = Clearance(spot_um=400, etch_raster_um=1000, safety_um=100)
+    yy, xx = np.indices(img.shape[:2])
+    R = cl.required_radius_um() / UM
+    for c in candidates_from_regions(regs, UM, cl):
+        circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
+        assert not (circ & ~gt[c.slot_id]).any(), c.slot_id

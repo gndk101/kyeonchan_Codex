@@ -24,6 +24,10 @@ segmentation:        # 시료 분리 (apm_point/segment.py). 실제 Platter View
   ncc_min: 0.4
   gap_trim_px: 3
   touch_keepout_um: 500      # 간격 미검출 시 이웃 쪽 금지 띠
+  clip_detect: true          # 구리색 클립 자동 제외 (현장: 클립 고정)
+  clip_hue_deg: [5, 45]      # 구리색 색상 범위 — 실제 Platter View 로 조정
+  clip_min_sat: 0.3
+  clip_keepout_um: 300       # 클립에서 측정 가능 면까지 거리
   min_area_ratio: 0.6
   min_contrast: 10.0
 
@@ -40,6 +44,7 @@ recipes:             # 승인된 조건만 등록. 아래는 형식 예시이며
       raster_um: 2000
       levels: null               # TODO
       time_per_level_s: null     # TODO
+      delay_after_etch_s: 5      # Harvard CNS SOP133 8.2.4: 최소 5초
     regions:
       - {name: "C 1s", pass_energy_eV: 50, step_eV: 0.1}
       - {name: "O 1s", pass_energy_eV: 50, step_eV: 0.1}

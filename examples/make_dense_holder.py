@@ -29,7 +29,11 @@ def _rect_poly(cx, cy, w, h, ang):
     return [(cx + x * c - y * s, cy + x * s + y * c) for x, y in pts]
 
 
-def make(gap_px=2.0, seed=0, n_empty=0, size=900, margin=30, shift=(3, -2), noise=4.0):
+COPPER = np.array([186.0, 116.0, 66.0])
+
+
+def make(gap_px=2.0, seed=0, n_empty=0, size=900, margin=30, shift=(3, -2), noise=4.0, clips=False):
+    """clips=True: 시료마다 바깥쪽(간격 반대편) 모서리를 누르는 구리색 클립을 그린다(현장과 같이)."""
     rng = np.random.default_rng(seed)
     H = W = size
     tex = _holder_texture(rng, H + 20, W + 20)
@@ -53,6 +57,7 @@ def make(gap_px=2.0, seed=0, n_empty=0, size=900, margin=30, shift=(3, -2), nois
     slots = [f"{l}-{s}" for l in labels for s in "TB"]
     empty = set(rng.choice(slots, size=n_empty, replace=False)) if n_empty else set()
     samples, gt = {}, {}
+    clip_cover = []
     for i, l in enumerate(labels):
         r, c = divmod(i, 3)
         cx = x0 + (c + 0.5) * cell
@@ -81,9 +86,24 @@ def make(gap_px=2.0, seed=0, n_empty=0, size=900, margin=30, shift=(3, -2), nois
             val_map = val + rng.normal(0, 3, (H, W)) + 8 * (np.indices((H, W))[1] / W)
             img = img * (1 - cover) + val_map * cover
             gt[sid] = cover > 0.5
+            if clips:
+                # 바깥쪽 긴 변 위로 비스듬히 걸친 클립 (홀더 → 시료)
+                edge_dy = -h / 2 if sub == "T" else h / 2
+                ex = pcx + rng.uniform(-0.25, 0.25) * w
+                ey = pcy + edge_dy
+                cang = math.radians(rng.uniform(55, 80)) * (1 if rng.random() < 0.5 else -1)
+                cpoly = _rect_poly(ex, ey, 10, 46, cang)
+                cb = Image.new("L", (W * SS, H * SS), 0)
+                ImageDraw.Draw(cb).polygon([(x * SS, y * SS) for x, y in cpoly], fill=255)
+                clip_cover.append(np.asarray(cb.resize((W, H), Image.BOX), float) / 255)
             samples[sid] = f"LOT{100 + i}_W{1 + (sub == 'B'):02d}_{'C' if sub == 'T' else 'E'}"
-    img = np.clip(img + rng.normal(0, noise, (H, W)), 0, 255).astype(np.uint8)
-    ref = np.clip(ref, 0, 255).astype(np.uint8)
+    img = img + rng.normal(0, noise, (H, W))
+    rgb = np.repeat(img[..., None], 3, axis=2)
+    for cc in clip_cover:
+        cu = COPPER + rng.normal(0, 5, (H, W, 3))
+        rgb = rgb * (1 - cc[..., None]) + cu * cc[..., None]
+    img = np.clip(rgb, 0, 255).astype(np.uint8)
+    ref = np.clip(np.repeat(ref[..., None], 3, axis=2), 0, 255).astype(np.uint8)
     geom = {"corners_px": {"tl": [x0, y0], "tr": [size - margin, y0],
                            "br": [size - margin, size - margin], "bl": [x0, size - margin]},
             "rows": 3, "cols": 3, "labels": "ABCDEFGHI"}
@@ -99,7 +119,7 @@ if __name__ == "__main__":
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "examples/dense")
     gap = float(sys.argv[2]) if len(sys.argv) > 2 else 2.0
     out.mkdir(parents=True, exist_ok=True)
-    img, ref, geom, samples, _ = make(gap_px=gap, n_empty=2)
+    img, ref, geom, samples, _ = make(gap_px=gap, n_empty=2, clips=True)
     Image.fromarray(img).save(out / "platter.png")
     Image.fromarray(ref).save(out / "empty_holder.png")
     (out / "loading.yaml").write_text(yaml.safe_dump({
