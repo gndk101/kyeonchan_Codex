@@ -133,6 +133,10 @@ calibration:                 # 선택: 픽셀 → 스테이지 mm 대응점 3개
 
 `slots:`(ROI 직접 지정) 방식은 칸별 Otsu 임계값을 쓰는 이전 방식으로 남겨 두었습니다. 촘촘한 로딩에는 홀더 모드를 쓰세요.
 
+## 현장 실행 (비개발자용)
+
+회사 PC에서는 `field_kit/` 폴더를 씁니다. 순서는 [`field_kit/GUIDE_KO.md`](field_kit/GUIDE_KO.md)에 있습니다: `1_install.bat` → `2_practice.bat` → `my_data` 채우기 → `3_run.bat`. 결과의 `summary.txt`에는 사진과 시료 이름이 들어가지 않습니다.
+
 ## 실행
 
 ```bash

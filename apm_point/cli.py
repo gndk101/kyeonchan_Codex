@@ -15,7 +15,7 @@ from .holder_geometry import HolderGeometry
 from .naming import load_apm_cs_csv
 from .platter import (Clearance, candidates_from_regions, draw_overlay, draw_regions_overlay,
                       find_candidates)
-from .segment import SegmentConfig, segment_samples
+from .segment import SegmentConfig, align_reference, segment_samples
 from .tree import build_tree
 from .validate import load_reference, validate
 
@@ -49,15 +49,19 @@ def run(args) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    samples = load_apm_cs_csv(args.apm_cs, cfg["naming"])
-    expected = [s.name(cfg["naming"]) for s in samples]
+    if args.apm_cs:
+        samples = load_apm_cs_csv(args.apm_cs, cfg["naming"])
+        expected = [s.name(cfg["naming"]) for s in samples]
+    else:
+        expected = None
+        print("[안내] 의뢰 파일 없이 실행합니다: 로딩표의 시료명을 그대로 씁니다.")
     holder_mode = "holder" in loading
     if holder_mode:
         loaded = {str(k): str(v) for k, v in loading["samples"].items()}
         slots = [Slot(k, (0, 0, 1, 1), v) for k, v in loaded.items()]
     else:
         slots = load_slots(loading)
-    problems = check_against_request(slots, expected)
+    problems = [] if expected is None else check_against_request(slots, expected)
     for p in problems:
         print("[로딩 불일치]", p)
     if problems and not args.force:
@@ -70,14 +74,25 @@ def run(args) -> int:
     um_per_px = float(loading["um_per_px"])
     cl = Clearance(**cfg["clearance"])
     pps = int(loading.get("points_per_sample", 1))
+    coord_shift = (0.0, 0.0)   # 기준(빈 홀더) 영상 좌표 → 이번 영상 좌표 (dx, dy)
     if holder_mode:
-        geom = HolderGeometry.from_config(loading["holder"])
         ref = None
         if loading.get("reference_image"):
             ref_path = Path(args.loading).parent / loading["reference_image"]
             ref = np.asarray(Image.open(ref_path).convert("RGB"))   # 컬러: 구리색 클립 검출에 필요
         else:
             print("[경고] 빈 홀더 기준 영상(reference_image)이 없어 정확도가 크게 떨어집니다.")
+        hcfg = dict(loading["holder"])
+        if loading.get("coords_on") == "reference":
+            if ref is None:
+                print("[중단] coords_on: reference 인데 빈 홀더 영상이 없습니다.")
+                return 2
+            # 모서리·보정점을 빈 홀더 사진에서 읽은 경우: 이번 사진에서 홀더가 옮겨 간 만큼 같이 옮긴다
+            _, (dy, dx) = align_reference(rgb, ref)
+            coord_shift = (float(dx), float(dy))
+            hcfg["corners_px"] = {k: [v[0] + dx, v[1] + dy] for k, v in hcfg["corners_px"].items()}
+            print(f"[정렬] 빈 홀더 사진 대비 이번 사진의 홀더 이동 (가로 {dx}, 세로 {dy}) px")
+        geom = HolderGeometry.from_config(hcfg)
         seg_cfg = SegmentConfig.from_config(cfg.get("segmentation", {}), um_per_px)
         regions, info = segment_samples(rgb, geom, loaded, seg_cfg, ref, loading.get("exclusions"))
         print("[분리]", {k: v for k, v in info.items() if k != "ncc_used"})
@@ -95,11 +110,14 @@ def run(args) -> int:
 
     stage = None
     if loading.get("calibration"):
-        aff = fit_affine(loading["calibration"])
+        sx, sy = coord_shift
+        aff = fit_affine([{"px": [p["px"][0] + sx, p["px"][1] + sy], "stage": p["stage"]}
+                          for p in loading["calibration"]])
         print(f"[보정] RMS {aff.rms_mm*1000:.1f} µm, 최대 {aff.max_mm*1000:.1f} µm")
         stage = {c.name: aff.apply(c.px) for c in cands}
 
-    tree = build_tree(cands, stage, cfg, args.recipe or loading.get("recipe"))
+    recipe = args.recipe or loading.get("recipe") or next(iter(cfg.get("recipes", {})), None)
+    tree = build_tree(cands, stage, cfg, recipe)
     (out / "tree.json").write_text(json.dumps(tree, ensure_ascii=False, indent=2), encoding="utf-8")
     overlay.save(out / "overlay.png")
     for c in cands:
@@ -123,7 +141,9 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="후보 점 생성 + 트리 초안 + (선택) 검증")
     r.add_argument("--config", required=True)
-    r.add_argument("--apm-cs", required=True, help="APM_CS 의뢰 CSV")
+    g = r.add_mutually_exclusive_group(required=True)
+    g.add_argument("--apm-cs", help="APM_CS 의뢰 CSV")
+    g.add_argument("--no-request", action="store_true", help="의뢰 파일 없이 로딩표 시료명 사용")
     r.add_argument("--loading", required=True, help="로딩 기록 YAML (슬롯·ROI·보정점)")
     r.add_argument("--image", required=True, help="Platter View 원본 이미지")
     r.add_argument("--out", default="out")
