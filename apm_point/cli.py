@@ -10,9 +10,12 @@ import yaml
 from PIL import Image
 
 from .calibration import fit_affine
-from .holder import check_against_request, load_slots
+from .holder import Slot, check_against_request, load_slots
+from .holder_geometry import HolderGeometry
 from .naming import load_apm_cs_csv
-from .platter import Clearance, draw_overlay, find_candidates
+from .platter import (Clearance, candidates_from_regions, draw_overlay, draw_regions_overlay,
+                      find_candidates)
+from .segment import SegmentConfig, segment_samples
 from .tree import build_tree
 from .validate import load_reference, validate
 
@@ -25,7 +28,12 @@ def run(args) -> int:
 
     samples = load_apm_cs_csv(args.apm_cs, cfg["naming"])
     expected = [s.name(cfg["naming"]) for s in samples]
-    slots = load_slots(loading)
+    holder_mode = "holder" in loading
+    if holder_mode:
+        loaded = {str(k): str(v) for k, v in loading["samples"].items()}
+        slots = [Slot(k, (0, 0, 1, 1), v) for k, v in loaded.items()]
+    else:
+        slots = load_slots(loading)
     problems = check_against_request(slots, expected)
     for p in problems:
         print("[로딩 불일치]", p)
@@ -38,10 +46,29 @@ def run(args) -> int:
     gray = np.asarray(img.convert("L"))
     um_per_px = float(loading["um_per_px"])
     cl = Clearance(**cfg["clearance"])
-    cands = find_candidates(gray, slots, um_per_px, cl,
-                            points_per_sample=int(loading.get("points_per_sample", 1)),
-                            sample_brighter=bool(loading.get("sample_brighter", True)),
-                            naming_cfg=cfg["naming"])
+    pps = int(loading.get("points_per_sample", 1))
+    if holder_mode:
+        geom = HolderGeometry.from_config(loading["holder"])
+        ref = None
+        if loading.get("reference_image"):
+            ref_path = Path(args.loading).parent / loading["reference_image"]
+            ref = np.asarray(Image.open(ref_path).convert("L"))
+        else:
+            print("[경고] 빈 홀더 기준 영상(reference_image)이 없어 정확도가 크게 떨어집니다.")
+        seg_cfg = SegmentConfig.from_config(cfg.get("segmentation", {}), um_per_px)
+        regions, info = segment_samples(gray, geom, loaded, seg_cfg, ref, loading.get("exclusions"))
+        print("[분리]", {k: v for k, v in info.items() if k != "ncc_used"})
+        cands = candidates_from_regions(regions, um_per_px, cl, pps, naming_cfg=cfg["naming"])
+        overlay = draw_regions_overlay(rgb, regions, cands, um_per_px, geom)
+        for r in regions:
+            touch = "-" if r.gap_px is None else f"{r.touching_px}px"
+            print(f"  {r.slot_id:4s} {r.name:20s} {r.rect_mm[0]:5.1f}x{r.rect_mm[1]:4.1f} mm "
+                  f"직사각형도 {r.rectangularity:.2f} 이웃과 맞닿은 길이 {touch:>6s} {'OK' if r.ok else '확인: ' + '; '.join(r.flags)}")
+    else:
+        cands = find_candidates(gray, slots, um_per_px, cl, points_per_sample=pps,
+                                sample_brighter=bool(loading.get("sample_brighter", True)),
+                                naming_cfg=cfg["naming"])
+        overlay = draw_overlay(rgb, cands, um_per_px, slots)
 
     stage = None
     if loading.get("calibration"):
@@ -51,10 +78,13 @@ def run(args) -> int:
 
     tree = build_tree(cands, stage, cfg, args.recipe or loading.get("recipe"))
     (out / "tree.json").write_text(json.dumps(tree, ensure_ascii=False, indent=2), encoding="utf-8")
-    draw_overlay(rgb, cands, um_per_px, slots).save(out / "overlay.png")
+    overlay.save(out / "overlay.png")
     for c in cands:
         print(f"{c.name:24s} slot={c.slot_id:6s} px=({c.px[0]:.0f},{c.px[1]:.0f}) "
-              f"여유 {c.clearance_um:.0f}/{c.required_um:.0f} µm {'OK' if c.ok else '부족'}")
+              f"여유 {c.clearance_um:.0f}/{c.required_um:.0f} µm "
+              f"{'확인 필요' if c.needs_review else 'OK'}")
+    n_rev = sum(c.needs_review for c in cands)
+    print(f"[요약] {len(cands)}점 중 확인 필요 {n_rev}점")
 
     if args.reference:
         rep = validate(tree, load_reference(args.reference), args.project_dir)

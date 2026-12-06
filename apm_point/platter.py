@@ -38,10 +38,15 @@ class Candidate:
     px: tuple[float, float]
     clearance_um: float
     required_um: float
+    seg_flags: tuple[str, ...] = ()   # 시료 분리 단계에서 나온 확인 요청
 
     @property
     def ok(self) -> bool:
         return self.clearance_um >= self.required_um
+
+    @property
+    def needs_review(self) -> bool:
+        return not self.ok or bool(self.seg_flags)
 
 
 def otsu_threshold(values: np.ndarray) -> float:
@@ -110,6 +115,57 @@ def find_candidates(gray: np.ndarray, slots: list[Slot], um_per_px: float,
         for name, (px, clr) in zip(names, picks):
             out.append(Candidate(slot.slot_id, name, px, clr, req))
     return out
+
+
+def candidates_from_regions(regions, um_per_px: float, clearance: Clearance,
+                            points_per_sample: int = 1, min_separation_um: float | None = None,
+                            naming_cfg: dict | None = None) -> list[Candidate]:
+    """segment.segment_samples 결과(시료별 usable 마스크)에서 측정점 후보를 만든다."""
+    from .naming import point_names
+
+    req = clearance.required_radius_um()
+    sep = min_separation_um if min_separation_um is not None else 2 * req
+    out = []
+    for r in regions:
+        names = point_names(r.name, points_per_sample, naming_cfg)
+        if not r.usable.any():
+            out.append(Candidate(r.slot_id, names[0], (float("nan"), float("nan")), 0.0, req, tuple(r.flags)))
+            continue
+        picks = pick_points(r.usable, um_per_px, clearance, points_per_sample, sep)
+        for name, (px, clr) in zip(names, picks):
+            out.append(Candidate(r.slot_id, name, px, clr, req, tuple(r.flags)))
+    return out
+
+
+def draw_regions_overlay(rgb: np.ndarray, regions, candidates: list[Candidate], um_per_px: float,
+                         geometry=None):
+    """분리된 시료 윤곽(정상 초록 / 확인 필요 주황), 측정점과 여유 반경, 칸 격자."""
+    from PIL import Image, ImageDraw
+
+    img = np.asarray(Image.fromarray(rgb).convert("RGB")).copy()
+    for r in regions:
+        if not r.mask.any():
+            continue
+        edge = r.mask & ~ndimage.binary_erosion(r.mask)
+        img[edge] = (255, 150, 0) if r.flags else (0, 220, 0)
+    pil = Image.fromarray(img)
+    d = ImageDraw.Draw(pil)
+    if geometry is not None:
+        for lab in geometry.labels:
+            poly = [tuple(p) for p in geometry.cell_polygon(lab)]
+            d.polygon(poly, outline=(80, 160, 255))
+            d.text((poly[0][0] + 3, poly[0][1] + 2), lab, fill=(80, 160, 255))
+    for c in candidates:
+        x, y = c.px
+        if not np.isfinite(x):
+            continue
+        rr = c.required_um / um_per_px
+        color = (230, 0, 0) if c.needs_review else (0, 255, 0)
+        d.ellipse([x - rr, y - rr, x + rr, y + rr], outline=color, width=2)
+        d.line([x - 4, y, x + 4, y], fill=color, width=2)
+        d.line([x, y - 4, x, y + 4], fill=color, width=2)
+        d.text((x - rr, y + rr + 2), c.slot_id + (" [CHECK]" if c.needs_review else ""), fill=color)
+    return pil
 
 
 def draw_overlay(rgb: np.ndarray, candidates: list[Candidate], um_per_px: float, slots: list[Slot]):

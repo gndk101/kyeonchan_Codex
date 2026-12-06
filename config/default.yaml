@@ -12,6 +12,21 @@ clearance:           # TODO: 현장 Spot Size·에칭 래스터 크기로 교체
   etch_raster_um: 2000
   safety_um: 200
 
+segmentation:        # 시료 분리 (apm_point/segment.py). 실제 Platter View 로 튜닝 필요
+  edge_margin_px: 2          # 경계 불확실성만큼 측정 가능 면을 깎음
+  min_size_mm: 3.0           # 시료 짧은 변 최소
+  max_size_mm: 30.0          # 시료 긴 변 최대
+  min_rectangularity: 0.85   # 컷 조각은 직사각형 → 이보다 낮으면 붙음/부분 검출 의심
+  max_touching_fraction: 0.3 # 위/아래 이웃과 간격 없이 맞닿은 길이 / 짧은 변
+  fg_sigma: 4.0
+  bg_sigma: 2.5
+  ncc_window: 7
+  ncc_min: 0.4
+  gap_trim_px: 3
+  touch_keepout_um: 500      # 간격 미검출 시 이웃 쪽 금지 띠
+  min_area_ratio: 0.6
+  min_contrast: 10.0
+
 survey:              # NEXSA 운영 매뉴얼 Survey 시작값
   lens_mode: Standard
   pass_energy_eV: 200
