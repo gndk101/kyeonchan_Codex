@@ -12,17 +12,17 @@ clearance:           # TODO: 현장 Spot Size·에칭 래스터 크기로 교체
   etch_raster_um: 2000
   safety_um: 200
 
-segmentation:        # 시료 분리 (apm_point/segment.py). 실제 Platter View 로 튜닝 필요
+segmentation:        # 시료 분리 (apm_point/segment.py). 일부 값은 가상 18개 로딩 학습값(examples/sim_train.py) — 실제 Platter View 로 재조정 필요
   edge_margin_px: 2          # 경계 불확실성만큼 측정 가능 면을 깎음
   min_size_mm: 3.0           # 시료 짧은 변 최소
   max_size_mm: 30.0          # 시료 긴 변 최대
   min_rectangularity: 0.85   # 컷 조각은 직사각형 → 이보다 낮으면 붙음/부분 검출 의심
   max_touching_fraction: 0.3 # 위/아래 이웃과 간격 없이 맞닿은 길이 / 짧은 변
-  fg_sigma: 4.0
-  bg_sigma: 2.5
+  fg_sigma: 4.5
+  bg_sigma: 1.6
   ncc_window: 7
-  ncc_min: 0.4
-  gap_trim_px: 3
+  ncc_min: 0.21
+  gap_trim_px: 4
   touch_keepout_um: 500      # 간격 미검출 시 이웃 쪽 금지 띠
   clip_detect: true          # 구리색 클립 자동 제외 (현장: 클립 고정)
   clip_hue_deg: [5, 45]      # 구리색 색상 범위 — 실제 Platter View 로 조정
@@ -37,10 +37,10 @@ segmentation:        # 시료 분리 (apm_point/segment.py). 실제 Platter View
   pair_max_offset_um: 1500
   pair_located_px: 8         # 경계 불확실 폭이 이 이하면 위치를 안다고 봄
   engrave_min_diff: 20       # 기준 영상에서 각인·구멍으로 볼 밝기 차(원본-중앙값)
-  fg_smooth_px: 2.0          # 전경 판정용 부호 차분 평활 σ(px)
-  pair_min_evidence: 1.5     # 위/아래 경계 증거(간격·색 단차 / 잡음) 최소값. 미만이면 경계 불확실 띠를 비움
+  fg_smooth_px: 2.7          # 전경 판정용 부호 차분 평활 σ(px)
+  pair_min_evidence: 2.8     # 위/아래 경계 증거(간격·색 단차 / 잡음) 최소값. 미만이면 경계 불확실 띠를 비움
   min_area_ratio: 0.6
-  min_contrast: 10.0
+  min_contrast: 5.0
 
 survey:              # NEXSA 운영 매뉴얼 Survey 시작값
   lens_mode: Standard
