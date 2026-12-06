@@ -28,6 +28,12 @@ segmentation:        # 시료 분리 (apm_point/segment.py). 실제 Platter View
   clip_hue_deg: [5, 45]      # 구리색 색상 범위 — 실제 Platter View 로 조정
   clip_min_sat: 0.3
   clip_keepout_um: 300       # 클립에서 측정 가능 면까지 거리
+  clip_prior: {T: left, B: right}   # 현장 배치: 위 시료 왼쪽 끝, 아래 시료 오른쪽 끝을 클립이 덮음
+  clip_zone_um: 2500         # 위 끝에서 측정 금지 길이 (클립 검출과 별개로 항상 적용)
+  ref_median_um: 800         # 기준 영상에서 지울 각인(십자선) 폭의 약 2배
+  pair_line_split: true      # 같은 칸 위/아래 시료를 직선 간격으로 나눔
+  pair_max_offset_um: 1500
+  pair_gap_max_contrast: 0.6
   min_area_ratio: 0.6
   min_contrast: 10.0
 

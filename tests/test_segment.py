@@ -148,3 +148,52 @@ def test_points_with_clips_stay_inside_sample(clipped):
     for c in candidates_from_regions(regs, UM, cl):
         circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
         assert not (circ & ~gt[c.slot_id]).any(), c.slot_id
+
+
+# ---- 현장 배치(엇갈린 위/아래 시료, 세로 클립) ----
+from make_real_layout import make_real  # noqa: E402
+
+SITE_CFG = SegmentConfig(um_per_px=60, clip_prior={"T": "left", "B": "right"})
+
+
+@pytest.fixture(scope="module")
+def site():
+    img, ref, geom, samples, gt = make_real(um_per_px=60, gap_mm=0.3, seed=1, n_empty=2)
+    regs, info = segment_samples(img, HolderGeometry.from_config(geom), samples, SITE_CFG, ref)
+    return img, gt, regs, info
+
+
+def test_site_layout_samples_recovered(site):
+    from apm_point.segment import copper_mask
+    img, gt, regs, _ = site
+    cm = copper_mask(img)
+    for r in regs:
+        g = gt[r.slot_id] & ~cm
+        assert iou(r.mask, g) > 0.85, r.slot_id
+
+
+def test_site_layout_points_avoid_clip_end_and_edges(site):
+    from apm_point.segment import copper_mask
+    img, gt, regs, _ = site
+    cm = copper_mask(img)
+    cl = Clearance(spot_um=400, etch_raster_um=2000, safety_um=200)
+    yy, xx = np.indices(img.shape[:2])
+    R = cl.required_radius_um() / 60
+    for c in candidates_from_regions(regs, 60, cl):
+        circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
+        assert not (circ & ~(gt[c.slot_id] & ~cm)).any(), c.slot_id
+
+
+def test_site_layout_clip_prior_excludes_expected_end(site):
+    """위 시료는 왼쪽 끝, 아래 시료는 오른쪽 끝 clip_zone 안에 측정 가능 면이 없어야 한다."""
+    _, gt, regs, _ = site
+    zone_px = SITE_CFG.clip_zone_um / 60
+    for r in regs:
+        if not r.usable.any():
+            continue
+        xs = np.nonzero(gt[r.slot_id])[1]
+        ux = np.nonzero(r.usable)[1]
+        if r.slot_id.endswith("-T"):
+            assert ux.min() > xs.min() + zone_px - 2, r.slot_id
+        else:
+            assert ux.max() < xs.max() - zone_px + 2, r.slot_id

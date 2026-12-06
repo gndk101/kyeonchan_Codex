@@ -20,6 +20,27 @@ from .tree import build_tree
 from .validate import load_reference, validate
 
 
+def write_summary(path: Path, cands, regions=None, info=None) -> None:
+    """이미지 없이 공유할 수 있는 텍스트 요약 (시료명·좌표·판정·사유만, 영상 정보 없음)."""
+    lines = []
+    if info:
+        lines.append(f"method: {info.get('method')}  noise_sigma: {info.get('noise_sigma')}  "
+                     f"shift_px: {info.get('reference_shift_px')}  clip_px: {info.get('clip_px')}")
+        if info.get("pair_gap_contrast"):
+            lines.append("pair_gap_contrast: " + ", ".join(f"{k}={v}" for k, v in info["pair_gap_contrast"].items()))
+    if regions:
+        lines.append("slot\tsample\tsize_mm\trect\ttouch_px\tclip_px\tflags")
+        for r in regions:
+            lines.append(f"{r.slot_id}\t{r.name}\t{r.rect_mm[0]:.1f}x{r.rect_mm[1]:.1f}\t{r.rectangularity:.2f}\t"
+                         f"{r.touching_px}\t{r.clip_px}\t{'; '.join(r.flags) or 'OK'}")
+    lines.append("point\tslot\tclearance_um\trequired_um\tneeds_review")
+    for c in cands:
+        lines.append(f"{c.name}\t{c.slot_id}\t{c.clearance_um:.0f}\t{c.required_um:.0f}\t{c.needs_review}")
+    n_rev = sum(c.needs_review for c in cands)
+    lines.append(f"summary: {len(cands)} points, {n_rev} need review")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def run(args) -> int:
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     loading = yaml.safe_load(Path(args.loading).read_text(encoding="utf-8"))
@@ -52,11 +73,11 @@ def run(args) -> int:
         ref = None
         if loading.get("reference_image"):
             ref_path = Path(args.loading).parent / loading["reference_image"]
-            ref = np.asarray(Image.open(ref_path).convert("L"))
+            ref = np.asarray(Image.open(ref_path).convert("RGB"))   # 컬러: 구리색 클립 검출에 필요
         else:
             print("[경고] 빈 홀더 기준 영상(reference_image)이 없어 정확도가 크게 떨어집니다.")
         seg_cfg = SegmentConfig.from_config(cfg.get("segmentation", {}), um_per_px)
-        regions, info = segment_samples(gray, geom, loaded, seg_cfg, ref, loading.get("exclusions"))
+        regions, info = segment_samples(rgb, geom, loaded, seg_cfg, ref, loading.get("exclusions"))
         print("[분리]", {k: v for k, v in info.items() if k != "ncc_used"})
         cands = candidates_from_regions(regions, um_per_px, cl, pps, naming_cfg=cfg["naming"])
         overlay = draw_regions_overlay(rgb, regions, cands, um_per_px, geom)
@@ -85,6 +106,7 @@ def run(args) -> int:
               f"{'확인 필요' if c.needs_review else 'OK'}")
     n_rev = sum(c.needs_review for c in cands)
     print(f"[요약] {len(cands)}점 중 확인 필요 {n_rev}점")
+    write_summary(out / "summary.txt", cands, holder_mode and regions or None, holder_mode and info or None)
 
     if args.reference:
         rep = validate(tree, load_reference(args.reference), args.project_dir)
