@@ -290,20 +290,131 @@ def _points_status(sim_train, case, cfg):
 
 
 def test_rect_assist_regression_1006_gt(tmp_path):
-    """1006 G-T: 보조 검출 전에는 측정원이 시료 밖에 걸쳤으나 확인 표시됨. 보조 검출 후에도
-    측정원이 걸친 채 자동 승인되면 안 된다(확인 유지 또는 안전한 점으로 이동)."""
+    """1006 G-T: 보조 검출 전에는 측정원이 시료 밖에 걸친 채 확인 표시만 됨(README 기록 사례).
+    보조 검출을 켜면 유효한 점이 생기고, 검수 플래그가 해제되며, 측정 범위 전체가 정답 시료 안에 있고
+    클립과 겹치지 않아야 한다."""
+    from dataclasses import replace
     sim_train, case = _sim_case(1006, tmp_path)
+    img, ref, geom, samples, gt, meta = case
     cfg = sim_train.base_config()
+    off, _ = _points_status(sim_train, case, replace(cfg, rect_assist=False))
+    assert off["G-T"] == (True, True)                 # 보조 검출 전: 확인 표시된 위험 배치
     st, regs = _points_status(sim_train, case, cfg)
     for sid, (review, unsafe) in st.items():
-        assert review or not unsafe, sid          # 확인 표시 없는 위험 배치 0
-    review, unsafe = st["G-T"]
-    assert review or not unsafe
-    # 자동 승인된 보조 검출 시료는 검출 변과 추정 변이 기록되어 있어야 한다
-    for r in regs.values():
-        if r.rect_fit is not None and r.rect_fit.accepted:
-            assert set(r.rect_fit.status) == {"top", "bottom", "left", "right"}
-            assert any(v == "detected" for v in r.rect_fit.status.values())
+        assert review or not unsafe, sid              # 확인 표시 없는 위험 배치 0
+    r = regs["G-T"]
+    assert r.rect_fit is not None and r.rect_fit.accepted
+    assert r.flags == []
+    c = [c for c in candidates_from_regions(list(regs.values()), 60, sim_train.CLEAR) if c.slot_id == "G-T"][0]
+    assert np.isfinite(c.px[0]) and not c.needs_review
+    R = sim_train.CLEAR.required_radius_um() / 60
+    yy, xx = np.indices(img.shape[:2])
+    circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
+    assert not (circ & ~gt["G-T"]).any()
+    assert not (circ & meta["clip_mask"]).any()
+    assert c.clearance_um >= c.required_um
+
+
+def _lowcontrast_touching(seed):
+    img, ref, geom, samples, gt, meta = make_real(um_per_px=60, gap_mm=0.0, seed=seed, films=True,
+                                                  si_brightness=100.0, film_plan=[("SiO2", 2.0)] * 9,
+                                                  return_meta=True)
+    return img, ref, geom, samples, gt, meta
+
+
+def test_rect_assist_keeps_uncertain_pair_band_unless_edge_detected():
+    """저대비 C/E 가 맞닿아 경계를 추정한 경우: 복구 후에도 불확실 띠를 측정 면에서 빼야 한다.
+    맞닿은 변을 새로 검출해 띠를 좁힌 경우에도 측정원은 정답 시료 안이어야 한다."""
+    from apm_point.segment import line_band
+    import sim_train
+    cfg = sim_train.base_config()
+    img, ref, geom, samples, gt, meta = _lowcontrast_touching(4)
+    regs, info = segment_samples(img, HolderGeometry.from_config(geom), samples, cfg, ref)
+    cands = {c.slot_id: c for c in candidates_from_regions(regs, 60, sim_train.CLEAR)}
+    R = sim_train.CLEAR.required_radius_um() / 60
+    yy, xx = np.indices(img.shape[:2])
+    lines = info["_pair_lines"]
+    n_kept = n_narrow = 0
+    for r in regs:
+        lab, _, sub = r.slot_id.partition("-")
+        if r.rect_fit is None or not r.rect_fit.accepted or lab not in lines or lines[lab][1] <= cfg.pair_located_px:
+            continue
+        band = line_band(img.shape[:2], lines[lab][0], lines[lab][1])
+        if any("좁힘" in n for n in r.notes):
+            n_narrow += 1
+            assert r.rect_fit.status["bottom" if sub == "T" else "top"] == "detected"
+        else:
+            n_kept += 1
+            assert not (r.usable & band).any(), r.slot_id
+            c = cands[r.slot_id]
+            if np.isfinite(c.px[0]):
+                assert not (((xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R) & band).any(), r.slot_id
+    assert n_kept + n_narrow > 0
+    for sid, c in cands.items():
+        if np.isfinite(c.px[0]) and not c.needs_review:
+            circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
+            assert not (circ & ~(gt[sid] & ~meta["clip_mask"])).any(), sid
+
+
+def test_rect_assist_both_recovered_uses_final_masks_and_is_order_independent():
+    import sim_train
+    cfg = sim_train.base_config()
+    img, ref, geom, samples, gt, meta = _lowcontrast_touching(3)
+    G = HolderGeometry.from_config(geom)
+    regs, _ = segment_samples(img, G, samples, cfg, ref)
+    rev = {k: samples[k] for k in sorted(samples, key=lambda s: (s[0], s[-1] != "B"))}
+    regs2, _ = segment_samples(img, G, rev, cfg, ref)
+    by1, by2 = {r.slot_id: r for r in regs}, {r.slot_id: r for r in regs2}
+    both = 0
+    for lab in "ABCDEFGHI":
+        t, b = by1[f"{lab}-T"], by1[f"{lab}-B"]
+        if t.rect_fit and b.rect_fit and t.rect_fit.accepted and b.rect_fit.accepted:
+            both += 1
+            assert not (t.mask & b.mask).any(), lab
+            assert not (t.usable & b.mask).any() and not (b.usable & t.mask).any(), lab
+    assert both > 0
+    for sid in samples:
+        assert by1[sid].flags == by2[sid].flags, sid
+        assert np.array_equal(by1[sid].usable, by2[sid].usable), sid
+
+
+def test_rect_consistency_requires_clip_even_when_none_detected():
+    """클립 필수 배치에서 화면 전체 클립 검출이 0건이어도 클립 검사를 건너뛰지 않는다."""
+    from apm_point.rectfit import RectFit
+    from apm_point.segment import _rect_consistency, _rect_resolvable, SampleRegion
+    img, ref, geom, samples, gt = make_real(um_per_px=60, seed=0, clips=False)
+    G = HolderGeometry.from_config(geom)
+    ys, xs = np.nonzero(gt["A-T"])
+    fit = RectFit(True, "", (xs.mean(), ys.mean()), 0.0,
+                  edges={"top": ys.min() - ys.mean(), "bottom": ys.max() - ys.mean(),
+                         "left": xs.min() - xs.mean(), "right": xs.max() - xs.mean()},
+                  unc={k: 3.0 for k in ("top", "bottom", "left", "right")},
+                  status={k: "detected" for k in ("top", "bottom", "left", "right")})
+    shape = img.shape[:2]
+    r = SampleRegion("A-T", "x", np.zeros(shape, bool), np.zeros(shape, bool), 0, (0, 0), 0, 0, None, [])
+    none = np.zeros(shape, bool)
+    reason = _rect_consistency(fit, r, shape, G, "A", "T", none, none, {}, SITE_CFG, color=True)
+    assert "클립" in reason
+    # 색으로 클립을 찾을 수 없는 영상(흑백)에서는 클립 경고 자체가 생기지 않으므로 검사도 하지 않는다
+    assert _rect_consistency(fit, r, shape, G, "A", "T", none, none, {}, SITE_CFG, color=False) == ""
+    # 보조 검출이 다시 검증하지 않는 경고는 승인되어도 지우지 않는다
+    assert not _rect_resolvable("빈 홀더 기준 영상 없이 분리됨 — 확인 필요")
+    assert _rect_resolvable("예상 위치(왼쪽 끝)에 클립이 보이지 않음")
+
+
+def test_rect_assist_keeps_clip_warning_when_no_clip_in_image():
+    """clip_prior 를 위 시료에만 두고 영상에 클립이 하나도 없을 때: 위 시료의 클립 경고가 남아야 한다."""
+    from dataclasses import replace
+    import sim_train
+    cfg = replace(sim_train.base_config(), clip_prior={"T": "left"})
+    img, ref, geom, samples, gt, meta = make_real(um_per_px=60, gap_mm=0.3, seed=0, films=True, clips=False,
+                                                  si_brightness=100.0,
+                                                  film_plan=[("SiO2", 2.0), ("SiO2", 120.0), ("SiO2", 300.0)] * 3,
+                                                  return_meta=True)
+    regs, _ = segment_samples(img, HolderGeometry.from_config(geom), samples, cfg, ref)
+    for r in regs:
+        if r.slot_id.endswith("-T"):
+            assert any("클립이 보이지" in f for f in r.flags), (r.slot_id, r.flags, r.notes)
 
 
 def test_rect_assist_never_approves_phantom_slot(tmp_path):
