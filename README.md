@@ -1,0 +1,94 @@
+# APM_CS → Platter View → Avantage Point 자동 지정 (오프라인 검증)
+
+장비를 움직이지 않고 다음 흐름을 검증하기 위한 도구입니다.
+
+1. **이름**: APM_CS 의뢰 CSV의 `Lot ID`, `Wafer 번호`, `컷팅 위치(C/E)`로 `LOT123_W07_C` 형태의 시료명을 만듭니다. 한 시료에 점이 둘 이상일 때만 `_P01`, `_P02`를 붙입니다.
+2. **로딩 연결**: `loading.yaml`에 서브슬롯과 시료명을 연결합니다. 의뢰 시료와 1:1로 맞지 않으면 중단합니다.
+3. **시료 분리**: 아래 [시료 분리](#시료-분리) 참고.
+4. **후보 점**: 측정 가능 면에서 경계·제외 영역·이웃 시료로부터 가장 먼 점을 고릅니다. 필요한 여유 반경은 `max(spot 반경, 에칭 래스터 외접원 반경) + 안전 여유`입니다.
+5. **좌표 변환**: 같은 로딩에서 이미 찍은 점 3개 이상(픽셀 ↔ 스테이지 mm)으로 아핀 보정을 하고 RMS/최대 잔차를 출력합니다.
+6. **트리 초안**: `Point → Survey(에칭 전) + Depth Profile(승인 레시피, Region, 종료 기준)`을 `tree.json`으로 씁니다. Depth Profile은 항상 `requires_review: true`입니다.
+7. **검증**: 기존 측정 건의 정답 CSV(`name, stage_x_mm, stage_y_mm, survey_file`)와 비교해 ① C/E 이름이 올바른 조각에 붙었는지 ② 에칭 여유 ③ Survey 파일 존재를 확인합니다.
+
+## 시료 분리
+
+촘촘한 로딩(3x3 홀더 A~I, 칸당 위/아래 2개, 최대 18개)을 위해 `loading.yaml`에 `holder:`가 있으면 `apm_point/segment.py`의 분리기를 씁니다. 사람이 칸마다 ROI를 그리지 않습니다.
+
+1. **홀더 격자**: Platter View 카메라는 고정이므로 홀더 네 모서리 픽셀을 한 번 재 두면 A~I 칸과 위(`-T`)/아래(`-B`) 서브슬롯이 자동으로 정해집니다.
+2. **빈 홀더 기준 영상 차분**: 같은 홀더를 빈 상태로 찍은 Platter View를 위상상관으로 정렬(이동 보정)하고, 격자 바깥 프레임에서 노출비와 잡음 σ를 추정해 차분합니다. Si 조각이 정반사로 홀더보다 **밝든 어둡든** 홀더와 다르면 전경이 됩니다.
+3. **국소 무늬 상관(NCC)**: 홀더가 실제로 보이는 곳은 기준 영상과 무늬가 같고, 웨이퍼 면은 무늬가 없습니다. 차분이 작고 *동시에* 무늬가 일치하는 곳만 '확실한 배경'으로 씁니다. 어두운 시료 안에 홀더 무늬가 비쳐 보여 생기는 오분리를 막습니다.
+4. **개수를 아는 watershed**: 로딩 기록에서 각 서브슬롯에 시료가 있는지 알기 때문에 서브슬롯마다 씨앗 하나를 두고 watershed를 돌립니다. 간격이 1 px이거나 일부 맞닿아도 반드시 두 영역으로 나뉩니다.
+5. **간격 판정은 원 해상도로**: 평활은 씨앗에만 쓰고, 간격(홀더가 보이는 1~2 px 선) 판정은 필터를 쓰지 않은 차분으로 합니다. 시료 가장자리 3 px 안에서만 간격 픽셀을 떼어냅니다.
+6. **형태 검사 → 필요한 것만 사람에게**: 시료마다 회전 최소 외접 직사각형을 맞춰 크기, 직사각형도, 위/아래 이웃과 맞닿은 길이, 다른 칸 침범, 면적 이상치를 검사합니다. 벗어나면 `needs_review`이고 오버레이에 주황 윤곽과 빨간 점으로 표시합니다. 로딩 기록에는 있지만 이미지에 없는 시료도 표시합니다.
+7. **안전 띠**: 측정 가능 면은 경계에서 `edge_margin_px`만큼, 이웃 시료에서 최소 몇 px 떨어지도록 잡습니다. 간격이 검출되지 않은 쌍은 `touch_keepout_um`(기본 500 µm)만큼 이웃 쪽을 비웁니다.
+
+### 합성 Platter View 시험 결과 (`examples/make_dense_holder.py`)
+
+16개 시료, 밝은 시료와 어두운 시료를 섞고 ±1.2° 회전, 경계는 부분 픽셀, 기준 영상은 (3, −2) px 이동과 노출 4% 차이, 잡음 σ 4. 간격마다 4회(64개 시료) 실행했습니다. 측정원은 spot 400 µm, 에칭 1 mm, 여유 100 µm입니다.
+
+| 위/아래 간격 | 기준 영상 | IoU 최소 / 평균 | 확인 필요 | 측정원이 자기 시료 밖으로 나감 |
+|---|---|---|---|---|
+| 0 px (맞닿음) | 있음 | 0.83 / 0.97 | 46/64 | 0 |
+| 1 px | 있음 | 0.93 / 0.98 | 20/64 | 0 |
+| 2 px 이상 | 있음 | 0.94 / 0.98 | 0/64 | 0 |
+| 0–3 px | **없음** | 0.00 / 0.70 | 전부 확인 요청 | 0.5 px 이하에서 1건 |
+
+→ **빈 홀더 기준 영상은 사실상 필수**입니다. 합성 시험에서 사람 확인 없이 넘어가려면 위/아래 간격이 Platter View에서 2 px 이상 보여야 했습니다. 실제 영상에서도 같은지는 아래 자료로 확인해야 합니다. 기준 영상이 없으면 모든 결과를 확인 요청으로 표시합니다.
+
+### 현장에서 준비할 것
+
+- **빈 홀더 Platter View**(홀더별 1장, 조명·카메라 설정 고정): `reference_image`
+- **홀더 네 모서리 픽셀 좌표**와 칸 이름 순서, 위/아래 방향 확인: `holder.corners_px`, `holder.labels`
+- **Platter View µm/px**: 1~2 px 간격이 실제로 몇 µm인지 판단하는 데 필요합니다.
+- 실제 로딩 영상 몇 장으로 `config/default.yaml`의 `segmentation` 값을 조정합니다.
+- 홀더가 회전해서 들어오는 경우는 아직 보정하지 않습니다(이동만 보정).
+
+```yaml
+# loading.yaml (홀더 모드)
+um_per_px: 50
+reference_image: empty_holder.png   # loading.yaml 기준 상대 경로
+holder:
+  corners_px: {tl: [30, 30], tr: [870, 30], br: [870, 870], bl: [30, 870]}
+  labels: ABCDEFGHI          # 좌상단부터 행 우선 (실제 홀더 표기와 확인 필요)
+samples:                     # 서브슬롯 → 시료명 (빈 자리는 적지 않음)
+  A-T: LOT123_W07_C
+  A-B: LOT123_W07_E
+exclusions:                  # 선택: 클립 등 (x0, y0, x1, y1)
+  A-T: [[30, 30, 60, 60]]
+calibration:                 # 선택: 픽셀 → 스테이지 mm 대응점 3개 이상
+  - {px: [0, 0], stage: [5.0, 30.0]}
+```
+
+`slots:`(ROI 직접 지정) 방식은 칸별 Otsu 임계값을 쓰는 이전 방식으로 남겨 두었습니다. 촘촘한 로딩에는 홀더 모드를 쓰세요.
+
+## 실행
+
+```bash
+pip install -e '.[test]'
+python examples/make_dense_holder.py examples/dense 2      # 합성 자료 (3x3 홀더, 간격 2 px)
+python examples/make_synthetic.py examples/synthetic      # 합성 자료 (ROI 방식, 2개 + 검증용 정답)
+apm-point run --config config/default.yaml \
+  --apm-cs examples/synthetic/apm_cs.csv --loading examples/synthetic/loading.yaml \
+  --image examples/synthetic/platter.png --out out \
+  --reference examples/synthetic/reference.csv --project-dir examples/synthetic/project
+pytest -q
+```
+
+출력: `out/overlay.png`(검토용 이미지), `out/tree.json`, `out/validation.json`.
+
+## 실제 자료로 바꿀 부분 (TODO)
+
+| 항목 | 위치 | 필요한 자료 |
+|---|---|---|
+| APM_CS 열 이름·웨이퍼 번호 표기 | `config/default.yaml` → `naming` | 의뢰 예시 1건 |
+| Spot Size, 에칭 래스터 크기 | `config/default.yaml` → `clearance` | 현장 조건 |
+| 에칭 조건·종료 기준 | `config/default.yaml` → `recipes` | 승인된 레시피 |
+| 시료 분리 파라미터 | `config/default.yaml` → `segmentation` | 실제 로딩 Platter View 몇 장 |
+| 홀더 모서리, 기준 영상, µm/px | `loading.yaml` | 빈 홀더 Platter View |
+| 픽셀 ↔ 스테이지 보정점 | `loading.yaml` → `calibration` | 같은 로딩의 Avantage 포인트 `Position` 값 |
+| 정답 CSV | `--reference` | 측정 점들의 Position, Survey 파일 경로 |
+
+## 범위 밖 (아직 확인 필요)
+
+- **Avantage로 Point 가져오기**: Thermo Maps XPS XML 가져오기가 후보입니다. 하지만 설치된 NEXSA/Avantage 버전에서 쓸 수 있는지, 가져온 점에 Survey·Depth Profile을 붙일 수 있는지 아직 확인하지 못했습니다. 그래서 이 도구는 `tree.json`까지만 만듭니다.
+- **C/E 조각 식별**: 이미지만으로는 판단하지 않고 로딩 기록(서브슬롯 ↔ 시료명)을 신뢰합니다.

@@ -185,5 +185,5 @@ def draw_overlay(rgb: np.ndarray, candidates: list[Candidate], um_per_px: float,
         d.ellipse([x - r, y - r, x + r, y + r], outline=color, width=2)
         d.line([x - 4, y, x + 4, y], fill=color, width=2)
         d.line([x, y - 4, x, y + 4], fill=color, width=2)
-        d.text((x + r + 3, y - 6), c.name + ("" if c.ok else " (여유 부족)"), fill=color)
+        d.text((x + r + 3, y - 6), c.name + ("" if c.ok else " [LOW MARGIN]"), fill=color)
     return img
