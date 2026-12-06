@@ -40,3 +40,8 @@ def test_friendly_errors(tmp_path):
     fit, check = fieldkit.read_calibration(p)
     with pytest.raises(fieldkit.FieldError, match="일직선"):
         fieldkit.calibration_report(fit, check)
+
+
+def test_kit_check_runs():
+    import kit
+    assert kit.main(["check"]) == 0
