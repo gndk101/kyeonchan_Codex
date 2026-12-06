@@ -426,3 +426,59 @@ def test_rect_assist_never_approves_phantom_slot(tmp_path):
     assert regs[ph].rect_fit is None or not regs[ph].rect_fit.accepted
     for sid, (review, unsafe) in st.items():
         assert review or not unsafe, sid
+
+
+def _box_fit(cx, cy, L, S, angle=0.0, unc=3.0):
+    from apm_point.rectfit import RectFit
+    sides = ("top", "bottom", "left", "right")
+    return RectFit(True, "", (float(cx), float(cy)), angle,
+                   edges={"top": -S / 2, "bottom": S / 2, "left": -L / 2, "right": L / 2},
+                   unc={k: unc for k in sides}, status={k: "detected" for k in sides})
+
+
+def _pair_cand(t_bottom, b_top, L=600, S=400, shape=(1400, 900)):
+    """T 의 아래 변 y=t_bottom, B 의 위 변 y=b_top (영상 좌표, 아래가 +)."""
+    from apm_point.segment import polygon_mask
+    ft = _box_fit(450, t_bottom - S / 2, L, S)
+    fb = _box_fit(450, b_top + S / 2, L, S)
+    return {"A-T": (ft, polygon_mask(shape, np.array(ft.corners())).copy()),
+            "A-B": (fb, polygon_mask(shape, np.array(fb.corners())).copy())}
+
+
+def test_pair_gap_sign_separated_touching_overlap():
+    from apm_point.segment import _pair_gap
+    # B 좌표계에서 B 위 변은 -10 px(B 중심 기준), T 아래 변이 -15 px 이면 실제 간격 +5 px
+    ft = _box_fit(0, -15 - 20, 100, 40)          # 아래 변 y = -15
+    fb = _box_fit(0, 0, 100, 20)                 # 위 변 y = -10
+    assert abs(_pair_gap(ft, fb) - 5.0) < 1e-6
+    c = _pair_cand(500, 505)
+    assert abs(_pair_gap(c["A-T"][0], c["A-B"][0]) - 5.0) < 1e-6     # 분리
+    c = _pair_cand(500, 500)
+    assert abs(_pair_gap(c["A-T"][0], c["A-B"][0])) < 1e-6           # 정확히 맞닿음
+    c = _pair_cand(510, 500)
+    assert abs(_pair_gap(c["A-T"][0], c["A-B"][0]) + 10.0) < 1e-6    # 10 px 겹침
+    # 회전해도 부호가 같아야 한다
+    ft, fb = _box_fit(0, -35, 100, 40, angle=0.05), _box_fit(0, 0, 100, 20, angle=0.05)
+    assert _pair_gap(ft, fb) > 0
+
+
+def test_pair_crosscheck_agreement_uses_correct_sign():
+    from apm_point.segment import _pair_crosscheck
+    max_gap = 10.0                               # 허용 최대 간격(px); tol = 3 + 3 + 2 = 8 px
+    agreed, rej = _pair_crosscheck(_pair_cand(500, 505), "A", max_gap)
+    assert agreed == {"A-T", "A-B"} and not rej                       # 분리 5 px: 일치
+    agreed, rej = _pair_crosscheck(_pair_cand(500, 500), "A", max_gap)
+    assert agreed == {"A-T", "A-B"} and not rej                       # 맞닿음: 일치
+    agreed, rej = _pair_crosscheck(_pair_cand(500, 515), "A", max_gap)
+    assert agreed == set() and not rej                                # 15 px 떨어짐: 허용 간격 초과
+    agreed, rej = _pair_crosscheck(_pair_cand(506, 500), "A", max_gap)
+    assert agreed == {"A-T", "A-B"} and not rej                       # 6 px 겹침: 위치 오차 안
+    # 10 px 겹침: 면적은 작은 쪽의 2.5% 라 3% 겹침 검사는 통과하지만 위치 오차 8 px 를 넘으므로 불일치
+    c = _pair_cand(510, 500)
+    ov = int((c["A-T"][1] & c["A-B"][1]).sum())
+    assert 0 < ov < 0.03 * c["A-T"][1].sum()
+    agreed, rej = _pair_crosscheck(c, "A", max_gap)
+    assert agreed == set() and not rej
+    # 큰 겹침은 둘 다 불승인
+    agreed, rej = _pair_crosscheck(_pair_cand(540, 500), "A", max_gap)
+    assert set(rej) == {"A-T", "A-B"} and agreed == set()

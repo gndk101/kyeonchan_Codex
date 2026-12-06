@@ -783,6 +783,40 @@ def _rect_resolvable(flag: str) -> bool:
     return flag.startswith(_RECT_RESOLVES)
 
 
+def _pair_gap(ft, fb) -> float:
+    """위 시료(T) 아래 변과 아래 시료(B) 위 변 사이 거리(px), B 좌표계의 v 축(영상 아래쪽이 +) 기준.
+    +: 두 변 사이가 떨어져 있음, 0: 정확히 맞닿음, -: T 가 B 안으로 겹침.
+    B 좌표계에서 top < bottom 이므로 B 위 변 좌표에서 T 아래 변 투영값을 뺀다."""
+    pt = np.mean(ft.side_segments()["bottom"], axis=0)
+    vb = np.array([-math.sin(fb.angle), math.cos(fb.angle)])
+    return float(fb.edges["top"] - (pt - np.array(fb.center)) @ vb)
+
+
+def _pair_crosscheck(cand: dict, labels, max_gap_px: float):
+    """같은 칸 위·아래가 둘 다 복구된 경우의 대조.
+    반환: (agreed — 맞닿은 두 변이 모두 검출이고 위치가 서로 맞는 슬롯, rejected — {slot: 겹친 px})
+    - 두 직사각형이 작은 쪽 면적의 3% 넘게 겹치면 둘 다 불승인.
+    - 두 변의 간격이 -tol(위치 오차 합 + 2 px 만큼의 겹침) 이상, max_gap_px 이하일 때만 일치로 본다.
+      겹침 면적이 3% 미만이어도 겹친 깊이가 tol 을 넘으면 일치가 아니므로 불확실 띠는 유지된다."""
+    agreed: set[str] = set()
+    rejected: dict[str, int] = {}
+    for label in labels:
+        t, bt = f"{label}-T", f"{label}-B"
+        if t not in cand or bt not in cand:
+            continue
+        (ft, rt), (fb, rb) = cand[t], cand[bt]
+        ov = int((rt & rb).sum())
+        if ov > 0.03 * min(rt.sum(), rb.sum()):
+            rejected[t] = rejected[bt] = ov
+            continue
+        if ft.status["bottom"] == "detected" and fb.status["top"] == "detected":
+            gap = _pair_gap(ft, fb)
+            tol = ft.unc["bottom"] + fb.unc["top"] + 2
+            if -tol <= gap <= max_gap_px:
+                agreed |= {t, bt}
+    return agreed, rejected
+
+
 def _rect_assist(regions, img, ref_al, calib, bg_sure, holder_mask, clip, geometry, cfg, info, exclusions):
     """확인 필요/점 없음 시료만 직사각형 테두리로 다시 찾는다 (apm_point/rectfit.py).
 
@@ -847,28 +881,12 @@ def _rect_assist(regions, img, ref_al, calib, bg_sure, holder_mask, clip, geomet
         cand[r.slot_id] = (fit, rect)
 
     # 2단계: 같은 칸 위·아래가 둘 다 복구되면 최종 직사각형끼리 대조
-    agreed: set[str] = set()
-    for label in geometry.labels:
-        t, bt = f"{label}-T", f"{label}-B"
-        if t not in cand or bt not in cand:
-            continue
-        (ft, rt), (fb, rb) = cand[t], cand[bt]
-        ov = int((rt & rb).sum())
-        if ov > 0.03 * min(rt.sum(), rb.sum()):
-            for sid in (t, bt):
-                by_id[sid].rect_fit.accepted = False
-                by_id[sid].rect_fit.reason = f"복구된 위·아래 직사각형이 {ov}px 겹침"
-                by_id[sid].notes.append(f"직사각형 보조 검출 불승인: 위·아래 직사각형이 {ov}px 겹침")
-                cand.pop(sid)
-            continue
-        # 맞닿은 변이 둘 다 검출이면 위치가 서로 맞는지: T 아래 변 중점에서 B 위 변까지 거리
-        if ft.status["bottom"] == "detected" and fb.status["top"] == "detected":
-            pt = np.mean(ft.side_segments()["bottom"], axis=0)
-            vb = np.array([-math.sin(fb.angle), math.cos(fb.angle)])
-            gap = float((pt - np.array(fb.center)) @ vb - fb.edges["top"])   # +: 사이 간격, -: 겹침
-            tol = ft.unc["bottom"] + fb.unc["top"] + 2
-            if -tol <= gap <= cfg.pair_max_offset_um / cfg.um_per_px:
-                agreed |= {t, bt}
+    agreed, rejected = _pair_crosscheck(cand, geometry.labels, cfg.pair_max_offset_um / cfg.um_per_px)
+    for sid, ov in rejected.items():
+        by_id[sid].rect_fit.accepted = False
+        by_id[sid].rect_fit.reason = f"복구된 위·아래 직사각형이 {ov}px 겹침"
+        by_id[sid].notes.append(f"직사각형 보조 검출 불승인: 위·아래 직사각형이 {ov}px 겹침")
+        cand.pop(sid)
 
     # 3단계: 최종 마스크로 측정 가능 면
     final = dict(pre)
