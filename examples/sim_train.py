@@ -58,9 +58,24 @@ def load_case(seed: int):
     rng = np.random.default_rng(10_000 + seed)
     gap = float(rng.choice(GAPS))
     noise = float(rng.uniform(3, 6))
+    kw = {}
+    stress = seed >= 3000
+    if stress:
+        # 스트레스 세트: 맨 Si 가 홀더 회색 근처, 절반은 간격 0 (맞닿은 C/E), 빈 자리 2개 중 1개는
+        # 로딩 기록에는 시료가 있다고 적힌 '유령' 자리(실제로는 비어 있음 → 반드시 확인 요청이어야 함)
+        gap = 0.0 if rng.random() < 0.5 else gap
+        kw = {"si_brightness": float(rng.uniform(80, 115)), "n_empty": 2}
     img, ref, geom, samples, gt, meta = make_real(um_per_px=UMPP, gap_mm=gap, seed=seed, noise=noise,
-                                                  films=True, return_meta=True)
+                                                  films=True, return_meta=True, **kw)
     meta.update(gap_mm=gap, noise=round(noise, 2), seed=seed)
+    if stress:
+        present = set(samples)
+        empty = sorted(f"{l}-{t}" for l in "ABCDEFGHI" for t in "TB" if f"{l}-{t}" not in present)
+        if empty:
+            ph = empty[0]
+            samples[ph] = f"PHANTOM_{ph}"
+            gt[ph] = np.zeros(img.shape[:2], bool)
+            meta["phantom"] = ph
     np.savez_compressed(f, img=img, ref=ref, geom=np.array(geom, dtype=object),
                         samples=np.array(samples, dtype=object), gt=np.array(gt, dtype=object),
                         meta=np.array(meta, dtype=object))
@@ -72,7 +87,9 @@ def evaluate_case(seed: int, cfg: SegmentConfig) -> dict:
     clip_gt = meta["clip_mask"]
     regs, _ = segment_samples(img, HolderGeometry.from_config(geom), samples, cfg, ref)
     R = CLEAR.required_radius_um() / UMPP
-    out = {"n": 0, "review": 0, "unsafe": 0, "unsafe_unflagged": 0, "no_point": 0, "ious": [], "fails": []}
+    out = {"n": 0, "review": 0, "unsafe": 0, "unsafe_unflagged": 0, "no_point": 0, "ious": [], "fails": [],
+           "per": {}}
+    rf = {r.slot_id: r for r in regs}
     for r in regs:
         g = gt[r.slot_id] & ~clip_gt
         out["ious"].append(float((r.mask & g).sum() / max((r.mask | g).sum(), 1)))
@@ -81,6 +98,8 @@ def evaluate_case(seed: int, cfg: SegmentConfig) -> dict:
         out["review"] += bool(c.needs_review)
         if not np.isfinite(c.px[0]):
             out["no_point"] += 1
+            out["per"][f"{seed}:{c.slot_id}"] = {"review": True, "unsafe": False, "no_point": True, "rect": False,
+                                                 "phantom": meta.get("phantom") == c.slot_id}
             m = meta.get(c.slot_id, {})
             out["fails"].append({"seed": seed, "slot": c.slot_id, "gap_mm": meta["gap_mm"], "film": m.get("film"),
                                  "nm": m.get("thickness_nm"), "rgb": m.get("rgb"), "si": meta.get("si_brightness"),
@@ -91,6 +110,11 @@ def evaluate_case(seed: int, cfg: SegmentConfig) -> dict:
         yy, xx = np.mgrid[y0:y1, x0:x1]
         circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
         ok = gt[c.slot_id][y0:y1, x0:x1] & ~clip_gt[y0:y1, x0:x1]
+        bad = bool((circ & ~ok).any())
+        r_ = rf.get(c.slot_id)
+        out["per"][f"{seed}:{c.slot_id}"] = {"review": bool(c.needs_review), "unsafe": bad, "no_point": False,
+                                             "rect": bool(r_ is not None and r_.rect_fit is not None and r_.rect_fit.accepted),
+                                             "phantom": meta.get("phantom") == c.slot_id}
         if (circ & ~ok).any():
             out["unsafe"] += 1
             out["unsafe_unflagged"] += not c.needs_review
@@ -124,6 +148,7 @@ def evaluate(cfgs: list[SegmentConfig], seeds: list[int], workers: int = 4) -> l
                 agg[ci][k] += o[k]
             agg[ci]["ious"] += o["ious"]
             agg[ci]["fails"] += o["fails"]
+            agg[ci].setdefault("per", {}).update(o["per"])
     for a in agg:
         a["iou_min"] = round(min(a["ious"]), 3) if a["ious"] else 0.0
         a["iou_mean"] = round(float(np.mean(a["ious"])), 3) if a["ious"] else 0.0
@@ -135,6 +160,35 @@ def summary(a: dict) -> str:
     return (f"시료 {a['n']}  확인필요 {a['review']}  위험(표시없음) {a['unsafe_unflagged']}  "
             f"측정원 밖(표시됨 포함) {a['unsafe']}  점 없음 {a['no_point']}  "
             f"IoU 최소/평균 {a['iou_min']}/{a['iou_mean']}  손실 {a['loss']:.2f}")
+
+
+def compare(seeds, name):
+    """직사각형 보조 검출 끔/켬을 같은 로딩에서 시료별로 비교."""
+    base = base_config()
+    off, on = evaluate([replace(base, rect_assist=False), replace(base, rect_assist=True)], seeds)
+    print(f"[{name} 보조검출 끔] {summary(off)}\n[{name} 보조검출 켬] {summary(on)}")
+    cat = {}
+    for k, a in off["per"].items():
+        b = on["per"].get(k)
+        if b is None:
+            continue
+        if a["review"] and not b["review"]:
+            key = "확인→자동승인 (안전)" if not b["unsafe"] else "확인→자동승인 (위험!)"
+        elif not a["review"] and b["review"]:
+            key = "자동→확인"
+        elif a["review"] and b["review"]:
+            key = "확인 유지"
+        else:
+            key = "자동 유지" + (" (위험!)" if b["unsafe"] else "")
+        if a["no_point"] and not b["no_point"]:
+            cat.setdefault("점 없음→점 생김", []).append(k)
+        if b["unsafe"] and b["review"]:
+            cat.setdefault("측정원 밖이지만 확인 표시", []).append(k)
+        if b["phantom"]:
+            cat.setdefault("유령 자리 결과: " + ("확인" if b["review"] else "자동승인(위험!)"), []).append(k)
+        cat.setdefault(key, []).append(k)
+    for k, v in sorted(cat.items()):
+        print(f"  {k}: {len(v)}  {v if len(v) <= 12 else v[:12] + ['…']}")
 
 
 def base_config() -> SegmentConfig:
@@ -157,12 +211,22 @@ def sample_params(rng, center: dict | None = None, scale: float = 1.0) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["baseline", "search"])
+    ap.add_argument("mode", choices=["baseline", "search", "compare"])
+    ap.add_argument("--set", default="test", choices=["test", "fresh", "stress"],
+                    help="compare 대상: test=시험 로딩(1000~), fresh=새 로딩(2000~), stress=저대비·맞닿음·유령 자리(3000~)")
+    ap.add_argument("--n", type=int, default=12)
     ap.add_argument("--train", type=int, default=16, help="학습 로딩 수 (로딩당 18개 시료)")
     ap.add_argument("--test", type=int, default=12, help="시험 로딩 수")
     ap.add_argument("--trials", type=int, default=40)
     ap.add_argument("--out", default="sim_result.json")
     a = ap.parse_args()
+    if a.mode == "compare":
+        start = {"test": 1000, "fresh": 2000, "stress": 3000}[a.set]
+        seeds = list(range(start, start + a.n))
+        for sd in seeds:
+            load_case(sd)
+        compare(seeds, a.set)
+        return
     train = list(range(a.train))
     test = list(range(1000, 1000 + a.test))
     t0 = time.time()

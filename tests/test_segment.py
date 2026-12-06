@@ -264,3 +264,54 @@ def test_touching_same_wafer_pair_located_by_color_step():
     review = [r.slot_id for r in regs if r.flags]
     assert len(review) <= 2, review
     _check_points_safe(regs, gt, meta["clip_mask"])
+
+
+# ---------------------------------------------------------------- 직사각형 보조 검출 회귀 사례
+def _sim_case(seed, tmp_path):
+    import sim_train
+    sim_train.CACHE = tmp_path
+    return sim_train, sim_train.load_case(seed)
+
+
+def _points_status(sim_train, case, cfg):
+    img, ref, geom, samples, gt, meta = case
+    regs, info = segment_samples(img, HolderGeometry.from_config(geom), samples, cfg, ref)
+    cl = sim_train.CLEAR
+    R = cl.required_radius_um() / 60
+    out = {}
+    for c in candidates_from_regions(regs, 60, cl):
+        if not np.isfinite(c.px[0]):
+            out[c.slot_id] = (True, False)
+            continue
+        yy, xx = np.indices(gt[c.slot_id].shape)
+        circ = (xx - c.px[0]) ** 2 + (yy - c.px[1]) ** 2 <= R * R
+        out[c.slot_id] = (bool(c.needs_review), bool((circ & ~(gt[c.slot_id] & ~meta["clip_mask"])).any()))
+    return out, {r.slot_id: r for r in regs}
+
+
+def test_rect_assist_regression_1006_gt(tmp_path):
+    """1006 G-T: 보조 검출 전에는 측정원이 시료 밖에 걸쳤으나 확인 표시됨. 보조 검출 후에도
+    측정원이 걸친 채 자동 승인되면 안 된다(확인 유지 또는 안전한 점으로 이동)."""
+    sim_train, case = _sim_case(1006, tmp_path)
+    cfg = sim_train.base_config()
+    st, regs = _points_status(sim_train, case, cfg)
+    for sid, (review, unsafe) in st.items():
+        assert review or not unsafe, sid          # 확인 표시 없는 위험 배치 0
+    review, unsafe = st["G-T"]
+    assert review or not unsafe
+    # 자동 승인된 보조 검출 시료는 검출 변과 추정 변이 기록되어 있어야 한다
+    for r in regs.values():
+        if r.rect_fit is not None and r.rect_fit.accepted:
+            assert set(r.rect_fit.status) == {"top", "bottom", "left", "right"}
+            assert any(v == "detected" for v in r.rect_fit.status.values())
+
+
+def test_rect_assist_never_approves_phantom_slot(tmp_path):
+    """로딩 기록에는 있지만 실제로 비어 있는 자리(홀더·각인만 보임)는 직사각형을 끼워 맞추지 않는다."""
+    sim_train, case = _sim_case(3000, tmp_path)
+    ph = case[5]["phantom"]
+    st, regs = _points_status(sim_train, case, sim_train.base_config())
+    assert st[ph][0], (ph, regs[ph].notes)
+    assert regs[ph].rect_fit is None or not regs[ph].rect_fit.accepted
+    for sid, (review, unsafe) in st.items():
+        assert review or not unsafe, sid

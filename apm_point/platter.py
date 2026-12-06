@@ -150,6 +150,25 @@ def draw_regions_overlay(rgb: np.ndarray, regions, candidates: list[Candidate], 
         img[edge] = (255, 150, 0) if r.flags else (0, 220, 0)
     pil = Image.fromarray(img)
     d = ImageDraw.Draw(pil)
+    # 직사각형 보조 검출: 검출한 변(청록 실선)과 추정한 변(자홍 점선)을 구분
+    for r in regions:
+        f = getattr(r, "rect_fit", None)
+        if f is None or not f.edges:
+            continue
+        for side, (p0, p1) in f.side_segments().items():
+            st = f.status.get(side)
+            if st == "detected":
+                d.line([p0, p1], fill=(0, 230, 230), width=2)
+            else:
+                n = max(int(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / 8), 1)
+                col = (255, 0, 255) if st == "estimated" else (255, 60, 60)
+                for i in range(0, n, 2):
+                    a = (p0[0] + (p1[0] - p0[0]) * i / n, p0[1] + (p1[1] - p0[1]) * i / n)
+                    b = (p0[0] + (p1[0] - p0[0]) * (i + 1) / n, p0[1] + (p1[1] - p0[1]) * (i + 1) / n)
+                    d.line([a, b], fill=col, width=2)
+        if not f.accepted:
+            c = f.side_segments()["top"][0]
+            d.text((c[0] + 2, c[1] - 12), "RECT?", fill=(255, 60, 60))
     if geometry is not None:
         for lab in geometry.labels:
             poly = [tuple(p) for p in geometry.cell_polygon(lab)]

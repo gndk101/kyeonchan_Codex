@@ -262,6 +262,7 @@ class SampleRegion:
     flags: list[str] = field(default_factory=list)
     clip_px: int = 0             # 시료를 덮은 클립 면적(px) — 정보용, 확인 요청 아님
     notes: list[str] = field(default_factory=list)   # 정보용 (확인 요청 아님)
+    rect_fit: object = None                           # rectfit.RectFit (보조 검출을 시도한 경우)
 
     @property
     def ok(self) -> bool:
@@ -294,6 +295,13 @@ class SegmentConfig:
     pair_line_split: bool = True         # 같은 칸 위/아래 시료를 직선 간격으로 나눔
     pair_max_offset_um: float = 1500.0   # 칸 중간선에서 간격 직선을 찾는 범위
     pair_min_evidence: float = 1.5       # 위/아래 경계 증거(간격 대비·색 단차 / 잡음 σ) 최소값
+    rect_assist: bool = True             # 확인 필요/점 없음 시료에 직사각형 테두리 보조 검출
+    rect_search_um: float = 1500.0       # 예상 위치에서 각 변을 찾을 범위
+    rect_angle_deg: float = 3.0
+    rect_size_tol: float = 0.12          # 사전 크기(같은 로딩 정상 시료 중앙값) 허용 편차
+    rect_min_continuity: float = 0.5     # 검출 변으로 볼 최소 연속성
+    rect_null_margin: float = 0.15       # 귀무(홀더만) 연속성 99% 분위수보다 이만큼 높아야 검출 변
+    rect_unc_floor_px: float = 3.0       # 검출 변 위치 오차 최소값 (가상 시험: 오차 90% 분위 3.1 px)
     pair_located_px: float = 8.0         # 경계 불확실 폭이 이 이하면 위치를 안다고 본다(이웃 띠만 적용)
     fg_smooth_px: float = 2.0            # 전경 판정용 부호 차분 평활(가우스 σ, px)
     engrave_min_diff: float = 20.0       # 기준 영상에서 각인·구멍으로 볼 (원본-중앙값) 밝기 차
@@ -760,4 +768,123 @@ def segment_samples(img: np.ndarray, geometry: HolderGeometry, samples: dict[str
         for r in regions:
             if 0 < r.area_mm2 < cfg.min_area_ratio * med_area:
                 r.flags.append(f"면적이 다른 시료보다 작음 {r.area_mm2:.0f}/{med_area:.0f} mm² (일부만 검출 가능성)")
+    if cfg.rect_assist and info["method"] == "reference-difference" and any(r.flags for r in regions):
+        _rect_assist(regions, img, ref_al, calib, bg_sure, holder_mask, clip, geometry, cfg, info, exclusions)
     return regions, info
+
+
+def _rect_assist(regions, img, ref_al, calib, bg_sure, holder_mask, clip, geometry, cfg, info, exclusions):
+    """확인 필요/점 없음 시료만 직사각형 테두리로 다시 찾는다 (apm_point/rectfit.py)."""
+    from . import rectfit
+
+    shape = img.shape[:2]
+    pri = rectfit.priors_from_regions(regions, geometry)
+    if pri is None:
+        info["rect_assist"] = "정상 시료가 3개 미만이라 사전 크기를 정할 수 없음"
+        return
+    a = img.astype(float)
+    b = ref_al.astype(float)
+    if a.ndim == 2:
+        a, b = a[..., None], b[..., None]
+    sel = calib if calib.sum() > 500 else np.ones(shape, bool)
+    ratio = _exposure_ratio(a, b, sel)
+    d = a - b * ratio
+    sig = 1.4826 * np.median(np.abs(d[sel] - np.median(d[sel], axis=0)), axis=0)
+    d = d / np.maximum(sig, 0.5)
+    holder_vis = bg_sure & holder_mask
+    rng = np.random.default_rng(0)
+    null_q, null_n = rectfit._null_continuity(d, holder_vis, 0.8 * pri["L"], rng, frame=calib)
+    info["rect_assist"] = {"null_q99": round(null_q, 3), "null_n": null_n, "prior_mm": (round(pri["L"] * cfg.um_per_px / 1000, 2),
+                                                                     round(pri["S"] * cfg.um_per_px / 1000, 2))}
+    good = {r.slot_id: r.mask for r in regions if not r.flags and r.mask.any()}
+    all_masks = {r.slot_id: r.mask for r in regions if r.mask.any()}
+    px_mm = cfg.um_per_px / 1000
+    for r in regions:
+        if not r.flags:
+            continue
+        ctr = rectfit.expected_center(geometry, r.slot_id, pri)
+        if ctr is None:
+            continue
+        label, _, sub = r.slot_id.partition("-")
+        partner = f"{label}-{'B' if sub == 'T' else 'T'}"
+        occl = clip.copy()
+        for sid, m in all_masks.items():
+            if sid != r.slot_id and (sid in good or sid == partner):
+                occl |= m
+        fit = rectfit.fit_rectangle(d, occl, holder_vis, {"center": ctr, "angle": pri["angle"], "L": pri["L"],
+                                                           "S": pri["S"]}, cfg.um_per_px, cfg.rect_search_um,
+                                    cfg.rect_angle_deg, cfg.rect_size_tol, null_q, cfg.rect_min_continuity,
+                                    cfg.rect_null_margin, cfg.rect_unc_floor_px)
+        r.rect_fit = fit
+        if fit.accepted:
+            reason = _rect_consistency(fit, r, shape, geometry, label, sub, bg_sure, clip, good, cfg)
+            if reason:
+                fit.accepted = False
+                fit.reason = reason
+        if not fit.accepted:
+            r.notes.append(f"직사각형 보조 검출 불승인: {fit.reason}")
+            continue
+        rect = polygon_mask(shape, np.array(fit.corners())) & polygon_mask(shape, geometry.cell_polygon(label))
+        shrink = {k: fit.unc[k] + cfg.edge_margin_px for k in fit.unc}
+        usable = polygon_mask(shape, np.array(fit.corners(shrink))).copy()
+        side = cfg.clip_prior.get(sub) if cfg.clip_prior else None
+        if side:
+            usable &= ~_rect_end_zone(fit, shape, side, cfg.clip_zone_um / cfg.um_per_px)
+        if clip.any():
+            usable &= ndimage.distance_transform_edt(~clip) > cfg.clip_keepout_um / cfg.um_per_px
+        others = np.zeros(shape, bool)
+        for sid, m in all_masks.items():
+            if sid != r.slot_id:
+                others |= m
+        if others.any():
+            usable &= ndimage.distance_transform_edt(~others) > cfg.edge_margin_px + 2
+        for e in (exclusions or {}).get(r.slot_id, []):
+            x0, y0, x1, y1 = e
+            usable[y0:y1, x0:x1] = False
+        old = "; ".join(r.flags)
+        r.mask = rect & ~clip
+        r.usable = usable & r.mask
+        r.area_mm2 = float(rect.sum() * px_mm ** 2)
+        r.rect_mm = (float((fit.edges["right"] - fit.edges["left"]) * px_mm),
+                     float((fit.edges["bottom"] - fit.edges["top"]) * px_mm))
+        r.rectangularity = 1.0
+        r.flags = []
+        det = ", ".join(f"{k}:{'검출' if v == 'detected' else '추정'}±{fit.unc[k] * cfg.um_per_px:.0f}µm"
+                        for k, v in fit.status.items())
+        r.notes.append(f"직사각형 보조 검출로 재판정 ({fit.reason}; {det}) — 원래 사유: {old}")
+
+
+def _rect_end_zone(fit, shape, side, zone_px):
+    """맞춘 직사각형의 왼쪽/오른쪽 끝 zone_px (클립 예상 위치)."""
+    yy, xx = np.indices(shape)
+    u = np.array([math.cos(fit.angle), math.sin(fit.angle)])
+    al = (xx - fit.center[0]) * u[0] + (yy - fit.center[1]) * u[1]
+    if side == "left":
+        return al <= fit.edges["left"] + zone_px
+    return al >= fit.edges["right"] - zone_px
+
+
+def _rect_consistency(fit, r, shape, geometry, label, sub, bg_sure, clip, good, cfg) -> str:
+    """맞춘 직사각형이 영상의 다른 증거와 어긋나면 사유를 돌려준다(빈 문자열이면 통과)."""
+    rect = polygon_mask(shape, np.array(fit.corners()))
+    n = max(int(rect.sum()), 1)
+    cell = polygon_mask(shape, geometry.cell_polygon(label))
+    if (rect & ~cell).sum() / n > 0.03:
+        return "직사각형이 칸 밖으로 나감"
+    inner = polygon_mask(shape, np.array(fit.corners({k: fit.unc[k] + 2 for k in fit.unc})))
+    if inner.any() and (inner & bg_sure).sum() / inner.sum() > 0.03:
+        return f"직사각형 안에 홀더 무늬가 보임 {(inner & bg_sure).sum() / inner.sum():.0%}"
+    for sid, m in good.items():
+        if (rect & m).sum() / n > 0.03:
+            return f"직사각형이 정상 시료 {sid} 와 겹침"
+    if r.mask.any():
+        dil = ndimage.binary_dilation(rect, iterations=3)
+        inside = (r.mask & dil).sum() / r.mask.sum()
+        if inside < 0.85:
+            return f"기존 검출 영역의 {1 - inside:.0%} 가 직사각형 밖"
+    side = cfg.clip_prior.get(sub) if cfg.clip_prior else None
+    if side and cfg.clip_detect and clip.any():
+        zone = _rect_end_zone(fit, shape, side, cfg.clip_zone_um / cfg.um_per_px) & ndimage.binary_dilation(rect, iterations=4)
+        if not (zone & clip).any():
+            return "직사각형의 클립 예상 끝에 클립이 없음"
+    return ""

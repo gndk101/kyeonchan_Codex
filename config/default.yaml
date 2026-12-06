@@ -41,6 +41,14 @@ segmentation:        # 시료 분리 (apm_point/segment.py). 일부 값은 가�
   pair_min_evidence: 2.8     # 위/아래 경계 증거(간격·색 단차 / 잡음) 최소값. 미만이면 경계 불확실 띠를 비움
   min_area_ratio: 0.6
   min_contrast: 5.0
+  # 저대비 시료 보조 검출 (apm_point/rectfit.py): 확인 필요/점 없음 시료만 직사각형 테두리로 다시 찾음
+  rect_assist: true
+  rect_search_um: 1500       # 예상 위치에서 각 변을 찾을 범위 (컷팅·장착 편차)
+  rect_angle_deg: 3.0
+  rect_size_tol: 0.12        # 사전 크기(같은 로딩 정상 시료 중앙값) 허용 편차
+  rect_min_continuity: 0.5   # 변을 따라 색 변화가 이어진 비율 최소값
+  rect_null_margin: 0.15     # 홀더만 있는 곳의 연속성(99% 분위)보다 이만큼 높아야 검출 변
+  rect_unc_floor_px: 3       # 검출 변 위치 오차 최소값
 
 survey:              # NEXSA 운영 매뉴얼 Survey 시작값
   lens_mode: Standard
